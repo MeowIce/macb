@@ -44,6 +44,9 @@ htmlcov/
 db_dead_letters_spool.jsonl
 log_dead_letters_spool.jsonl
 
+# Local audit reports
+audit/
+
 # Local environment & secrets
 .env
 .env.*
@@ -66,3 +69,6 @@ $RECYCLE.BIN/
 # Local binaries and symlinks
 powershell
 powershell.exe
+
+# Local agent context (not published)
+/AGENTS.md
