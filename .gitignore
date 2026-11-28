@@ -47,6 +47,9 @@ log_dead_letters_spool.jsonl
 # Local audit reports
 audit/
 
+# Media cache (downloaded attachments)
+mediacache/
+
 # Local environment & secrets
 .env
 .env.*

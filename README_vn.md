@@ -89,6 +89,7 @@ Cài đặt các gói thư viện cần thiết thông qua công cụ `pip`:
 
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-dev.txt   # chỉ cần khi chạy bộ test
 
 ```
 
@@ -107,6 +108,8 @@ Các biến môi trường chính trong `.env`:
 * `TARGET_GUILD_ID`: Mã ID của Máy chủ Discord cần giám sát.
 * `LOG_CHANNEL_ID`: Mã ID của kênh văn bản dùng để nhận nội dung log.
 * `BOT_LANG`: Lựa chọn ngôn ngữ hiển thị; nhập `"en"` cho tiếng Anh hoặc `"vi"` cho tiếng Việt.
+
+`TARGET_GUILD_ID` và `LOG_CHANNEL_ID` là bắt buộc; bot dừng ngay khi khởi động nếu thiếu. Tệp đính kèm được cache trong `CACHE_DIR` (90 ngày, dọn theo tuổi).
 
 Cấu trúc mẫu trong `.env`:
 

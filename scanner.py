@@ -13,6 +13,7 @@ logger = logging.getLogger("MacbLogger")
 EDIT_COMPARE_CHUNK = 250
 FULL_SWEEP_INTERVAL_SECONDS = 24 * 3600
 RECENT_WINDOW_LIMIT = 100
+MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
@@ -95,7 +96,7 @@ class StartupScanner:
             if not hasattr(channel, "archived_threads"):
                 continue
             try:
-                async for thread in channel.archived_threads(limit=None):
+                async for thread in channel.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
                     if thread.id in seenThreads:
                         continue
                     if thread.permissions_for(guild.me).read_message_history:
@@ -109,6 +110,11 @@ class StartupScanner:
         startTime = time.perf_counter()
         self.bot.isScanning = True
         await self.bot.updateBotPresence(isSyncing=True)
+        if guild.me is None:
+            logger.warning("Guild member cache not ready; skipping startup scan this boot")
+            self.bot.isScanning = False
+            await self.bot.updateBotPresence(0)
+            return
 
         oldestId, latestMessagesMap = await asyncio.to_thread(self.bot.databaseManager.getStartupMetadata)
         if latestMessagesMap is None:
@@ -253,6 +259,8 @@ class StartupScanner:
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                         self.bot.globalOldestDate = msg.created_at
                     saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
+                    for attachment in msg.attachments:
+                        self.bot.mediaManager.scheduleCache(attachment.url)
                     if len(saveBatch) >= config.scanChunkSize:
                         await self.flushBatch(channel, saveBatch)
 
@@ -261,23 +269,11 @@ class StartupScanner:
             compareBatch.clear()
 
             if offlineEdits:
-                for edit in offlineEdits:
-                    await self.bot.logDispatcher.enqueueLogAction({
-                        "logType": "offlineEdit",
-                        "channelId": channel.id,
-                        "messageId": edit["messageId"],
-                        "authorId": edit["authorId"],
-                        "authorName": edit["authorName"],
-                        "authorAvatar": edit["authorAvatar"],
-                        "oldContent": edit["oldContent"],
-                        "newContent": edit["newContent"],
-                        "contentTypes": edit["contentTypes"],
-                        "changedFields": edit["changedFields"]
-                    })
                 self.bot.hourlyEditedMessages += len(offlineEdits)
                 self.bot.totalEditedMessages += len(offlineEdits)
 
-            await self.bot.databaseManager.saveChannelScanStates([(channel.id, time.time())])
+            if doFullSweep:
+                await self.bot.databaseManager.saveChannelScanStates([(channel.id, time.time())])
             if maxLocalId is None:
                 return
 
@@ -341,16 +337,7 @@ class StartupScanner:
             changed = compareMessage(dbRow, msg)
             if not changed:
                 continue
-            edits.append({
-                "messageId": msg.id,
-                "authorId": msg.author.id,
-                "authorName": msg.author.name,
-                "authorAvatar": msg.author.display_avatar.url if msg.author.display_avatar else "",
-                "oldContent": dbRow[9] if dbRow[9] is not None else "",
-                "newContent": msg.content if msg.content is not None else "",
-                "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
-                "changedFields": changed
-            })
+            edits.append(msg.id)
             await self.bot.databaseManager.enqueueAction(
                 "updateFields",
                 (msg.id, {
@@ -361,6 +348,20 @@ class StartupScanner:
                     "updatedAt": self.bot.databaseManager.nextStamp()
                 })
             )
+            for attachment in msg.attachments:
+                self.bot.mediaManager.scheduleCache(attachment.url)
+            await self.bot.logDispatcher.enqueueLogAction({
+                "logType": "offlineEdit",
+                "channelId": msg.channel.id,
+                "messageId": msg.id,
+                "authorId": msg.author.id,
+                "authorName": msg.author.name,
+                "authorAvatar": msg.author.display_avatar.url if msg.author.display_avatar else "",
+                "oldContent": dbRow[9] if dbRow[9] is not None else "",
+                "newContent": msg.content if msg.content is not None else "",
+                "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
+                "changedFields": changed
+            })
         return edits
 
     async def dispatchDeleteBatch(self, channel, deletes):

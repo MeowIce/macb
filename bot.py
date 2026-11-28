@@ -106,12 +106,14 @@ class HealthWatchdog:
                 logger.error(f"Watchdog loop execution exception: {str(watchdogEx)}")
 
     async def _cancelTask(self, task):
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        if not task or task.done():
+            return
+        task.cancel()
+        await asyncio.wait([task])
+        if not task.cancelled():
+            error = task.exception()
+            if error and not isinstance(error, asyncio.CancelledError):
+                logger.debug(f"Task stopped with error during cancel: {str(error)}")
 
     async def resurrectTask(self, taskName):
         loop = asyncio.get_running_loop()
@@ -187,7 +189,7 @@ class MediaManager:
         task.add_done_callback(self.pendingCacheTasks.discard)
 
     async def ensureCached(self, url):
-        if self.readCachedBytes(url) is not None:
+        if await asyncio.to_thread(self.readCachedBytes, url) is not None:
             return True
         async with self.cacheSemaphore:
             try:
@@ -401,7 +403,7 @@ class MACB(commands.Bot):
             except Exception as fetchError:
                 logger.error(f"Failed to fetch log channel: {str(fetchError)}")
                 return False
-        counters = self.takeReportCounters()
+        counters = self.takeReportCounters() if not isManual else (self.hourlyNewMessages, self.hourlyEditedMessages, self.hourlyDeletedMessages)
         titleText = getLocaleString("periodicReportHourly" if config.reportTaskSched == "hourly" else "periodicReportDaily")
         currentTimeStr = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         totalMsgsCount = await asyncio.to_thread(self.databaseManager.getTotalMessageCount)
@@ -463,7 +465,7 @@ async def main():
     mainTask = asyncio.current_task()
     loop = asyncio.get_running_loop()
 
-    def requestShutdown(signum, frame):
+    def requestShutdown(*args):
         loop.call_soon_threadsafe(mainTask.cancel)
 
     for signalName in ("SIGTERM", "SIGBREAK"):

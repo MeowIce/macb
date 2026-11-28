@@ -85,6 +85,7 @@ cd macb
 Install the required packages using `pip`:
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-dev.txt   # only needed to run the test suite
 ```
 
 ### 3. Configuration (`.env`)
@@ -101,6 +102,8 @@ Key environment variables in `.env`:
 *   `TARGET_GUILD_ID`: The ID of the Discord Guild (Server) you want to monitor.
 *   `LOG_CHANNEL_ID`: The ID of the text channel where log messages should be sent.
 *   `BOT_LANG`: Choose `"en"` for English or `"vi"` for Vietnamese.
+
+`TARGET_GUILD_ID` and `LOG_CHANNEL_ID` are required; the bot stops at startup with a clear message if either is blank. Attachments are cached under `CACHE_DIR` (90 days, age-based eviction).
 
 Example `.env` content:
 ```env

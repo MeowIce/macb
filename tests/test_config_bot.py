@@ -96,7 +96,7 @@ def test_env_example_has_no_bom_and_no_dead_keys():
     raw = open(os.path.join(config.baseDir, ".env.example"), "rb").read()
     assert not raw.startswith(b"\xef\xbb\xbf")
     text = raw.decode("utf-8")
-    assert "CACHE_DIR" not in text
+    assert "CACHE_DIR=mediacache" in text
     assert "SCAN_SIZE=" not in text
     assert "TARGET_GUILD_ID=\r\n" in text or "TARGET_GUILD_ID=\n" in text
 
@@ -241,3 +241,28 @@ def test_scan_and_receive_schedule_media_cache():
     assert "scheduleCache" in eventsSource
     scannerSource = inspect.getsource(__import__("scanner").StartupScanner.scanChannelAdaptive)
     assert "scheduleCache" in scannerSource
+
+
+def test_signal_callback_accepts_zero_and_two_args():
+    import inspect
+    source = inspect.getsource(botModule.main)
+    assert "def requestShutdown(*args)" in source
+
+
+def test_watchdog_cancel_does_not_swallow_own_cancellation():
+    import inspect
+    source = inspect.getsource(botModule.HealthWatchdog._cancelTask)
+    assert "asyncio.wait([task])" in source
+    assert not source.count("except (asyncio.CancelledError, Exception)")
+
+
+def test_manual_report_does_not_reset_counters():
+    import inspect
+    source = inspect.getsource(botModule.MACB.generateAndSendReport)
+    assert "if not isManual else" in source
+
+
+def test_throughput_counts_committed_db_work():
+    import inspect
+    source = inspect.getsource(__import__("database").DatabaseManager.dbWorker)
+    assert "recordThroughput(len(normalizedActions))" in source

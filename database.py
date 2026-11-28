@@ -161,6 +161,7 @@ class DatabaseManager:
             self.workerTask = loop.create_task(self.dbWorker())
             self.workerTask.add_done_callback(self._onWorkerDone)
             loop.create_task(self.replayDbDeadLetters())
+            loop.create_task(self.replayDbSpool())
 
     def _onWorkerDone(self, task):
         if task.cancelled():
@@ -182,8 +183,9 @@ class DatabaseManager:
             logger.error(f"DB queue full; persisting action {actionType} to dead letter")
             if self.metricsTracker:
                 self.metricsTracker.incrementQueueDropped()
-            await self._persistDeadLetter(actionType, actionData, 0, "db queue full timeout")
-            return False
+            persisted = await self._persistDeadLetter(actionType, actionData, 0, "db queue full timeout")
+            return bool(persisted)
+
         except Exception as ex:
             logger.error(f"Error enqueuing database action: {str(ex)}")
             return False
@@ -225,10 +227,52 @@ class DatabaseManager:
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLettered()
                 logger.critical(f"Spooled dead-letter DB action to disk: {actionType}")
+                persisted = True
             except Exception as spoolEx:
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLetterPersistFailed()
                 logger.critical(f"Disk spool fallback failed: {str(spoolEx)}")
+        return persisted
+
+    def _readDbSpool(self):
+        if not os.path.exists(DB_SPOOL_PATH):
+            return []
+        entries = []
+        with open(DB_SPOOL_PATH, "r", encoding="utf-8") as spoolFile:
+            for line in spoolFile:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        os.replace(DB_SPOOL_PATH, DB_SPOOL_PATH + ".replayed")
+        return entries
+
+    async def replayDbSpool(self):
+        if not self.isReady:
+            return 0
+        try:
+            entries = await asyncio.to_thread(self._readDbSpool)
+        except Exception as ex:
+            logger.error(f"Failed to read DB dead-letter spool: {str(ex)}")
+            return 0
+        replayed = 0
+        for entry in entries:
+            actionType = entry.get("actionType")
+            actionData = entry.get("actionData")
+            if not actionType:
+                continue
+            try:
+                self.dbQueue.put_nowait((actionType, actionData))
+            except asyncio.QueueFull:
+                await self._persistDeadLetter(actionType, actionData, entry.get("attempts", 0), entry.get("lastError", "spool replay"))
+                continue
+            replayed += 1
+        if replayed:
+            logger.info(f"Replayed {replayed} spooled dead-letter DB actions")
+        return replayed
 
     def _loadDbDeadLetterRows(self):
         cursor = self.writeConn.cursor()
@@ -412,7 +456,7 @@ class DatabaseManager:
                     except Exception as batchError:
                         failedError = batchError
                         logger.error(f"Error processing database batch: {str(batchError)}")
-                        if not self._isConnectionHealthy(self.writeConn):
+                        if not await asyncio.to_thread(self._isConnectionHealthy, self.writeConn):
                             try:
                                 self.writeConn.close()
                             except Exception:
@@ -420,6 +464,7 @@ class DatabaseManager:
                             self.writeConn = None
                 if self.metricsTracker and failedError is None:
                     self.metricsTracker.recordDbLatency(time.perf_counter() - batchStart)
+                    self.metricsTracker.recordThroughput(len(normalizedActions))
 
                 if failedError is not None:
                     for qName, actType, actData, attempts in normalizedActions:

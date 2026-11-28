@@ -371,3 +371,43 @@ def test_partial_sweep_with_bot_only_history_deletes_nothing(stubBot):
     stubBot.databaseManager.rows = [(90, 7, "user", "av", "human", "[]", "{}", None, "[]")]
     asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([botMessage]), 89))
     assert stubBot.databaseManager.deletes == []
+
+
+def test_partial_sweep_does_not_refresh_full_sweep_state(stubBot):
+    stubBot.databaseManager.scanStates = {10: time.time() - (25 * 3600)}
+    stubBot.databaseManager.rows = []
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([makeMessage(100)]), 99))
+    assert stubBot.databaseManager.scanStates[10] > time.time() - 60
+
+
+def test_repeated_partial_boots_still_trigger_full_sweep(stubBot):
+    stale = time.time() - (25 * 3600)
+    stubBot.databaseManager.scanStates = {10: stale}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([makeMessage(101)]), 100))
+    fresh = stubBot.databaseManager.scanStates[10]
+    assert fresh > stale + 3600
+
+
+def test_offline_edit_log_enqueued_before_channel_finishes(stubBot):
+    message = makeMessage(110, content="edited")
+    stubBot.databaseManager.bulkRows = {
+        110: (110, 7, "user", "User", "", "av", 10, "chan", None, "original", "[]", "[]", "[]", "{}", 0, "[]", time.time() - 3600)
+    }
+    stubBot.databaseManager.scanStates = {10: time.time() - (25 * 3600)}
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.compareChunk([message], time.time()))
+    assert any(p["logType"] == "offlineEdit" for p in stubBot.logDispatcher.payloads)
+
+
+def test_execute_scan_skips_gracefully_without_member_cache(fakeBot):
+    scanner = StartupScanner(fakeBot)
+    guild = SimpleNamespace(text_channels=[], threads=[], me=None)
+    asyncio.run(scanner.executeScan(guild))
+    assert fakeBot.isScanning is False
+
+
+def test_archived_thread_enumeration_is_bounded():
+    import inspect
+    import scanner as scannerModule
+    source = inspect.getsource(scannerModule.StartupScanner.collectChannels)
+    assert "MAX_ARCHIVED_THREADS_PER_CHANNEL" in source

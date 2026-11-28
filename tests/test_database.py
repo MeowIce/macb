@@ -233,3 +233,55 @@ def test_get_channel_rows_tolerates_malformed_reply_json(manager):
     rows = manager.getChannelRowsAfter(10, 0, 10)
     assert rows is not None
     assert [row[0] for row in rows] == [500]
+
+
+def test_spool_replay_requeues_and_archives(manager, tmp_path, monkeypatch):
+    import asyncio
+
+    spoolPath = tmp_path / "spool.jsonl"
+    entries = [
+        {"actionType": "save", "actionData": list(makeRow(300)), "attempts": 1, "lastError": "x", "createdAt": time.time()},
+        {"notJson": True},
+    ]
+    with open(spoolPath, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(entries[0]) + "\n")
+        handle.write("garbage line\n")
+        handle.write(json.dumps({"actionType": "delete", "actionData": 301, "attempts": 2}) + "\n")
+    monkeypatch.setattr(databaseModule, "DB_SPOOL_PATH", str(spoolPath))
+
+    async def scenario():
+        return await manager.replayDbSpool()
+
+    replayed = asyncio.run(scenario())
+    assert replayed == 2
+    assert not spoolPath.exists()
+    assert spoolPath.with_suffix(".jsonl.replayed").exists()
+
+
+def test_quick_check_runs_off_the_event_loop(manager):
+    import inspect
+    source = inspect.getsource(databaseModule.DatabaseManager.dbWorker)
+    assert "to_thread(self._isConnectionHealthy" in source
+
+
+def test_enqueue_reports_false_when_nothing_could_be_persisted(manager, monkeypatch):
+    import asyncio
+
+    manager.dbQueue = asyncio.Queue(maxsize=1)
+    manager.dbQueue.put_nowait(("save", list(makeRow(1))))
+
+    async def alwaysFail(*args, **kwargs):
+        return False
+
+    manager._persistDeadLetter = alwaysFail
+    assert asyncio.run(manager.enqueueAction("save", list(makeRow(2)))) is False
+
+
+def test_enqueue_reports_true_when_action_was_persisted_to_db(manager):
+    import asyncio
+
+    manager.dbQueue = asyncio.Queue(maxsize=1)
+    manager.dbQueue.put_nowait(("save", list(makeRow(1))))
+    assert asyncio.run(manager.enqueueAction("save", list(makeRow(2)))) is True
+    stored = manager.writeConn.execute("SELECT COUNT(*) FROM dbDeadLetters").fetchone()[0]
+    assert stored == 1
