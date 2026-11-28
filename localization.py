@@ -149,6 +149,10 @@ stringsMap = {
         "editFieldReply": "phản hồi",
         "editFieldEmbeds": "embed",
         "editFieldStickers": "sticker",
+        "editFieldContentType": "loại tệp",
+        "contentUnchanged": "[Nội dung chữ không đổi]",
+        "editFieldContentType": "loại tệp",
+        "contentUnchanged": "[Nội dung chữ không đổi]",
     },
     "en": {
         "text": "Text",
@@ -298,6 +302,8 @@ stringsMap = {
         "editFieldReply": "reply",
         "editFieldEmbeds": "embed",
         "editFieldStickers": "sticker",
+        "editFieldContentType": "media type",
+        "contentUnchanged": "[Text content unchanged]",
     }
 }
 

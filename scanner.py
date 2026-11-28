@@ -34,12 +34,13 @@ def compareMessage(dbRow, msg):
         cleanDbAtts = [cleanAttachmentUrl(u) for u in (json.loads(dbAttachmentsRaw) if dbAttachmentsRaw else [])]
     except Exception:
         cleanDbAtts = []
-    cleanCurrentAtts = [cleanAttachmentUrl(url) for url, _ in collectAttachments(msg)]
+    currentAttachments = collectAttachments(msg)
+    cleanCurrentAtts = [cleanAttachmentUrl(url) for url, _ in currentAttachments]
     try:
         dbTypes = json.loads(dbContentTypesRaw) if dbContentTypesRaw else []
     except Exception:
         dbTypes = []
-    currentTypes = [att.content_type for att in msg.attachments]
+    currentTypes = [contentType for _, contentType in currentAttachments]
     try:
         dbReplyEntry = json.loads(dbReplyRefRaw) if dbReplyRefRaw else {}
     except Exception:
@@ -340,17 +341,18 @@ class StartupScanner:
             if not changed:
                 continue
             edits.append(msg.id)
+            collectedAttachments = collectAttachments(msg)
             await self.bot.databaseManager.enqueueAction(
                 "updateFields",
                 (msg.id, {
                     "content": msg.content,
-                    "attachments": json.dumps([att.url for att in msg.attachments]),
-                    "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
+                    "attachments": json.dumps([url for url, _ in collectedAttachments]),
+                    "contentTypes": json.dumps([contentType for _, contentType in collectedAttachments]),
                     "replyReference": json.dumps(buildReplyRef(msg)),
                     "updatedAt": self.bot.databaseManager.nextStamp()
                 })
             )
-            for attachmentUrl, _ in collectAttachments(msg):
+            for attachmentUrl, _ in collectedAttachments:
                 self.bot.mediaManager.scheduleCache(attachmentUrl)
             await self.bot.logDispatcher.enqueueLogAction({
                 "logType": "offlineEdit",

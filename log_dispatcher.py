@@ -66,6 +66,7 @@ def describeChangedFields(changedFields):
         "attachments": getLocaleString("editFieldAttachment"),
         "reply": getLocaleString("editFieldReply"),
         "embeds": getLocaleString("editFieldEmbeds"),
+        "contentTypes": getLocaleString("editFieldContentType"),
         "stickers": getLocaleString("editFieldStickers")
     }
     labels = [mapping.get(field, field) for field in changedFields if field != "content"]
@@ -545,10 +546,15 @@ class LogDispatcher:
         changedNote = describeChangedFields(payload.get("changedFields"))
         footer = f"\n\n-# {getLocaleString('sentTime')}: {currentTimeStr}"
 
+        contentUnchanged = oldText == newText
+
         def renderEditBody(oldValue, newValue):
             rendered = f"**{getLocaleString('msgType')}:** {determineMessageType(payload.get('newContent') or '', payload.get('contentTypes'))}"
-            rendered += f"\n\n**{getLocaleString('beforeEdit')}:**\n```{oldValue or getLocaleString('empty')}```"
-            rendered += f"\n\n**{getLocaleString('afterEdit')}:**\n```{newValue or getLocaleString('empty')}```"
+            if contentUnchanged:
+                rendered += f"\n\n**{getLocaleString('content')}:** {getLocaleString('contentUnchanged')}"
+            else:
+                rendered += f"\n\n**{getLocaleString('beforeEdit')}:**\n```{oldValue or getLocaleString('empty')}```"
+                rendered += f"\n\n**{getLocaleString('afterEdit')}:**\n```{newValue or getLocaleString('empty')}```"
             if changedNote:
                 rendered += f"\n\n{changedNote}"
             return rendered + footer

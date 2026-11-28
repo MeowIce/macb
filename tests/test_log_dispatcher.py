@@ -362,3 +362,23 @@ def test_forward_reference_is_not_used_as_reply_id():
     run(dispatcher.processSingleDeletePipeline(10, msg, {}))
     text = "".join(item.content for item in channel.sent[0]["kwargs"]["view"].walk_children() if hasattr(item, "content"))
     assert "Phản hồi" not in text and "Replying to" not in text
+
+
+def test_edit_card_without_content_change_does_not_show_two_empty_blocks():
+    channel = FakeChannel()
+    dispatcher, _ = buildDispatcher(channel)
+    payload = {
+        "logType": "offlineEdit",
+        "messageId": "123456789012345678",
+        "authorId": 5,
+        "authorName": "a",
+        "channelId": 10,
+        "oldContent": "",
+        "newContent": "",
+        "contentTypes": "[]",
+        "changedFields": ["contentTypes"],
+    }
+    run(dispatcher.processSingleEditPipeline(payload))
+    text = "".join(item.content for item in channel.sent[0]["kwargs"]["view"].walk_children() if hasattr(item, "content"))
+    assert text.count("[Trống]") == 0 and text.count("[Empty]") == 0
+    assert "media type" in text or "loại tệp" in text

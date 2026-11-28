@@ -451,3 +451,15 @@ def test_compare_detects_changed_forward_snapshot():
              json.dumps(dbRef), 0, "[]", time.time() - 3600]
     changed = compareMessage(dbRow, message)
     assert "reply" in changed
+
+
+def test_compare_and_write_use_the_same_attachment_source():
+    import inspect
+    import scanner as scannerModule
+
+    compareSource = inspect.getsource(scannerModule.compareMessage)
+    writeSource = inspect.getsource(scannerModule.StartupScanner.compareChunk)
+    assert "collectAttachments(msg)" in compareSource
+    assert "currentTypes = [contentType for _, contentType in currentAttachments]" in compareSource
+    assert "contentTypes\": json.dumps([contentType for _, contentType in collectedAttachments])" in writeSource
+    assert "att.url for att in msg.attachments" not in writeSource
