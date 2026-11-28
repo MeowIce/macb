@@ -411,3 +411,43 @@ def test_archived_thread_enumeration_is_bounded():
     import scanner as scannerModule
     source = inspect.getsource(scannerModule.StartupScanner.collectChannels)
     assert "MAX_ARCHIVED_THREADS_PER_CHANNEL" in source
+
+
+def test_forwarded_message_is_saved_with_snapshot():
+    import datetime
+    from message_fields import buildReplyRef
+
+    snapshot = SimpleNamespace(
+        content="original text", attachments=[], embeds=[], stickers=[],
+        created_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+        type=SimpleNamespace(value=0), edited_timestamp=None, flags=0,
+    )
+    message = makeMessage(120, content="boost")
+    message.reference = SimpleNamespace(type=SimpleNamespace(value=1), message_id=1234, channel_id=55, guild_id=66)
+    message.message_snapshots = [snapshot]
+    ref = buildReplyRef(message)
+    assert ref["type"] == "forward"
+    assert ref["snapshot"]["content"] == "original text"
+
+
+def test_compare_detects_changed_forward_snapshot():
+    import copy
+    import datetime
+    from message_fields import buildReplyRef
+
+    def snapshotWith(content):
+        return SimpleNamespace(
+            content=content, attachments=[], embeds=[], stickers=[],
+            created_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+            type=SimpleNamespace(value=0), edited_timestamp=None, flags=0,
+        )
+
+    message = makeMessage(121, content="boost")
+    message.reference = SimpleNamespace(type=SimpleNamespace(value=1), message_id=1234, channel_id=55, guild_id=66)
+    message.message_snapshots = [snapshotWith("new text")]
+    dbRef = {"type": "forward", "messageId": 1234, "channelId": 55, "guildId": 66,
+             "snapshot": {"content": "old text", "attachments": [], "contentTypes": [], "embeds": [], "stickers": [], "createdAt": 1.0}}
+    dbRow = [121, 7, "user", "User", None, "av", 10, "chan", None, "boost", "[]", "[]", "[]",
+             json.dumps(dbRef), 0, "[]", time.time() - 3600]
+    changed = compareMessage(dbRow, message)
+    assert "reply" in changed

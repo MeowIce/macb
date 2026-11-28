@@ -322,11 +322,12 @@ class LogDispatcher:
         replyIds = []
         for m in messagesList:
             replyEntry = m.get("replyReference") or {}
-            if replyEntry.get("messageId"):
+            if replyEntry.get("messageId") and replyEntry.get("type") != "forward":
                 replyIds.append(replyEntry["messageId"])
         for m in messagesList:
-            if not m.get("replyContent") and (m.get("replyReference") or {}).get("messageId"):
-                replyIds.append(m["replyReference"]["messageId"])
+            replyEntry = m.get("replyReference") or {}
+            if not m.get("replyContent") and replyEntry.get("messageId") and replyEntry.get("type") != "forward":
+                replyIds.append(replyEntry["messageId"])
         if not replyIds:
             return {}
         return await asyncio.to_thread(self.bot.databaseManager.getMessagesBulk, list(set(replyIds)))
@@ -381,7 +382,16 @@ class LogDispatcher:
         sentTimeStr = createdUtc.astimezone().strftime("%d/%m/%Y %H:%M:%S")
         detectTimeStr = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         replyEntry = msg.get("replyReference") or {}
-        replyId = replyEntry.get("messageId") if isinstance(replyEntry, dict) else None
+        isForward = isinstance(replyEntry, dict) and replyEntry.get("type") == "forward"
+        replyId = replyEntry.get("messageId") if isinstance(replyEntry, dict) and not isForward else None
+        forwardBlock = ""
+        if isForward:
+            snapshot = replyEntry.get("snapshot") or {}
+            originId = replyEntry.get("messageId") or getLocaleString("unknown")
+            forwardBlock = f"\n\n**{getLocaleString('forwardedFrom')}:** `{originId}`"
+            snapshotContent = (snapshot.get("content") or "").strip()
+            if snapshotContent:
+                forwardBlock += f"\n\n**{getLocaleString('forwardedContent')}:**\n```{escapeFence(snapshotContent[:1500])}```"
         replyContent = None
         if replyId:
             replyData = replyCache.get(replyId)
@@ -420,7 +430,7 @@ class LogDispatcher:
         msgTypeLabel = determineMessageType(content, msg.get("contentTypes"))
 
         def renderDeleteBody(displayValue):
-            rendered = f"**{getLocaleString('msgType')}:** {msgTypeLabel}" + replyBlock
+            rendered = f"**{getLocaleString('msgType')}:** {msgTypeLabel}" + replyBlock + forwardBlock
             if content:
                 rendered += f"\n\n**{getLocaleString('content')}:**\n```{displayValue}```"
             else:

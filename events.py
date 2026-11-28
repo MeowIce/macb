@@ -9,48 +9,19 @@ from datetime import datetime, timezone
 import config
 from localization import getLocaleString
 import collections
+from message_fields import (
+    buildReplyRef,
+    cleanAttachmentUrl,
+    collectAttachments,
+    extractMessageTuple,
+    isForwardedMessage,
+)
 
 logger = logging.getLogger("MacbLogger")
 
 
-def cleanAttachmentUrl(urlStr):
-    if not urlStr:
-        return ""
-    return urlStr.split("?")[0]
-
-
-def buildReplyRef(message):
-    if message.reference and message.reference.message_id:
-        return {"messageId": message.reference.message_id, "channelId": message.reference.channel_id}
-    return {}
-
-
 def extractMessageFields(message, updatedAt):
-    attachmentsList = [att.url for att in message.attachments]
-    contentTypesList = [att.content_type for att in message.attachments]
-    stickersList = [st.url for st in message.stickers] if hasattr(message, "stickers") else []
-    embedsData = [emb.to_dict() for emb in message.embeds]
-    avatarUrl = message.author.display_avatar.url if message.author.display_avatar else ""
-    parentName = getattr(getattr(message.channel, "parent", None), "name", "")
-    return (
-        message.id,
-        message.author.id,
-        message.author.name,
-        getattr(message.author, "display_name", ""),
-        getattr(message.author, "global_name", ""),
-        avatarUrl,
-        message.channel.id,
-        message.channel.name,
-        parentName,
-        message.content,
-        json.dumps(attachmentsList),
-        json.dumps(stickersList),
-        json.dumps(embedsData),
-        json.dumps(buildReplyRef(message)),
-        message.type.value if hasattr(message.type, "value") else 0,
-        json.dumps(contentTypesList),
-        updatedAt
-    )
+    return extractMessageTuple(message, message.channel, updatedAt)
 
 
 class BotEvents:
@@ -146,8 +117,8 @@ class BotEvents:
             if message.author.bot:
                 return
             messageData = extractMessageFields(message, self.bot.databaseManager.nextStamp())
-            for attachment in message.attachments:
-                self.bot.mediaManager.scheduleCache(attachment.url)
+            for attachmentUrl, _ in collectAttachments(message):
+                self.bot.mediaManager.scheduleCache(attachmentUrl)
             enqueued = await self.bot.databaseManager.enqueueAction("save", messageData)
             if enqueued:
                 self.markLiveEvent(message.id)

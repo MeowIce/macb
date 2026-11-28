@@ -321,3 +321,44 @@ def test_delete_view_survives_backtick_prefixed_content():
     run(dispatcher.processSingleDeletePipeline(10, msg, {}))
     view = channel.sent[0]["kwargs"]["view"]
     assert view.content_length() <= MAX_COMPONENT_TEXT
+
+
+def test_delete_card_shows_forwarded_origin_and_content():
+    channel = FakeChannel()
+    dispatcher, _ = buildDispatcher(channel)
+    msg = {
+        "messageId": "123456789012345678",
+        "authorId": 5,
+        "authorName": "a",
+        "content": "boost",
+        "attachments": [],
+        "replyReference": {
+            "type": "forward",
+            "messageId": 1234,
+            "channelId": 55,
+            "snapshot": {"content": "original elsewhere", "attachments": [], "contentTypes": []},
+        },
+        "contentTypes": "[]",
+    }
+    run(dispatcher.processSingleDeletePipeline(10, msg, {}))
+    view = channel.sent[0]["kwargs"]["view"]
+    text = "".join(item.content for item in view.walk_children() if hasattr(item, "content"))
+    assert "1234" in text
+    assert "original elsewhere" in text
+
+
+def test_forward_reference_is_not_used_as_reply_id():
+    channel = FakeChannel()
+    dispatcher, _ = buildDispatcher(channel)
+    msg = {
+        "messageId": "123456789012345678",
+        "authorId": 5,
+        "authorName": "a",
+        "content": "x",
+        "attachments": [],
+        "replyReference": {"type": "forward", "messageId": 1234, "snapshot": {"content": "y"}},
+        "contentTypes": "[]",
+    }
+    run(dispatcher.processSingleDeletePipeline(10, msg, {}))
+    text = "".join(item.content for item in channel.sent[0]["kwargs"]["view"].walk_children() if hasattr(item, "content"))
+    assert "Phản hồi" not in text and "Replying to" not in text

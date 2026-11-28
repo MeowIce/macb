@@ -6,6 +6,12 @@ import json
 from datetime import datetime, timezone
 import config
 from localization import getLocaleString
+from message_fields import (
+    buildReplyRef,
+    cleanAttachmentUrl,
+    collectAttachments,
+    extractMessageTuple,
+)
 import gc
 
 logger = logging.getLogger("MacbLogger")
@@ -19,33 +25,8 @@ MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
 
 
-def cleanAttachmentUrl(urlStr):
-    if not urlStr:
-        return ""
-    return urlStr.split("?")[0]
-
-
-def buildReplyRef(message):
-    if message.reference and message.reference.message_id:
-        return {"messageId": message.reference.message_id, "channelId": message.reference.channel_id}
-    return {}
-
-
 def extractScanTuple(msg, channel, updatedAt):
-    attachmentsList = [att.url for att in msg.attachments]
-    contentTypesList = [att.content_type for att in msg.attachments]
-    stickersList = [st.url for st in msg.stickers] if hasattr(msg, "stickers") else []
-    embedsData = [emb.to_dict() for emb in msg.embeds]
-    avatarUrl = msg.author.display_avatar.url if msg.author.display_avatar else ""
-    return (
-        msg.id, msg.author.id, msg.author.name, getattr(msg.author, "display_name", ""),
-        getattr(msg.author, "global_name", ""), avatarUrl,
-        channel.id, channel.name, getattr(getattr(channel, "parent", None), "name", ""),
-        msg.content, json.dumps(attachmentsList), json.dumps(stickersList), json.dumps(embedsData),
-        json.dumps(buildReplyRef(msg)), msg.type.value if hasattr(msg.type, "value") else 0,
-        json.dumps(contentTypesList), updatedAt
-    )
-
+    return extractMessageTuple(msg, channel, updatedAt)
 
 def compareMessage(dbRow, msg):
     dbContent, dbAttachmentsRaw, dbReplyRefRaw, dbContentTypesRaw = dbRow[9], dbRow[10], dbRow[13], dbRow[15]
@@ -53,17 +34,21 @@ def compareMessage(dbRow, msg):
         cleanDbAtts = [cleanAttachmentUrl(u) for u in (json.loads(dbAttachmentsRaw) if dbAttachmentsRaw else [])]
     except Exception:
         cleanDbAtts = []
-    cleanCurrentAtts = [cleanAttachmentUrl(att.url) for att in msg.attachments]
+    cleanCurrentAtts = [cleanAttachmentUrl(url) for url, _ in collectAttachments(msg)]
     try:
         dbTypes = json.loads(dbContentTypesRaw) if dbContentTypesRaw else []
     except Exception:
         dbTypes = []
     currentTypes = [att.content_type for att in msg.attachments]
     try:
-        dbReplyId = (json.loads(dbReplyRefRaw) if dbReplyRefRaw else {}).get("messageId")
+        dbReplyEntry = json.loads(dbReplyRefRaw) if dbReplyRefRaw else {}
     except Exception:
-        dbReplyId = None
-    currentReplyId = msg.reference.message_id if msg.reference else None
+        dbReplyEntry = {}
+    dbReplyId = dbReplyEntry.get("messageId") if isinstance(dbReplyEntry, dict) else None
+    dbReplyType = dbReplyEntry.get("type") if isinstance(dbReplyEntry, dict) else None
+    currentRef = buildReplyRef(msg)
+    currentReplyId = currentRef.get("messageId")
+    currentReplyType = currentRef.get("type")
     changed = []
     if (dbContent if dbContent is not None else "") != (msg.content if msg.content is not None else ""):
         changed.append("content")
@@ -71,8 +56,12 @@ def compareMessage(dbRow, msg):
         changed.append("attachments")
     if dbTypes != currentTypes:
         changed.append("contentTypes")
-    if dbReplyId != currentReplyId:
+    if (dbReplyId, dbReplyType) != (currentReplyId, currentReplyType):
         changed.append("reply")
+    if dbReplyType == "forward" or currentReplyType == "forward":
+        if (dbReplyEntry.get("snapshot") or {}) != (currentRef.get("snapshot") or {}):
+            if "reply" not in changed:
+                changed.append("reply")
     return changed
 
 
@@ -256,8 +245,8 @@ class StartupScanner:
                         compareBatch.clear()
                     continue
                 saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
-                for attachment in msg.attachments:
-                    self.bot.mediaManager.scheduleCache(attachment.url)
+                for attachmentUrl, _ in collectAttachments(msg):
+                    self.bot.mediaManager.scheduleCache(attachmentUrl)
                 if len(saveBatch) >= config.scanChunkSize:
                     await self.flushBatch(channel, saveBatch)
 
@@ -272,8 +261,8 @@ class StartupScanner:
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                         self.bot.globalOldestDate = msg.created_at
                     saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
-                    for attachment in msg.attachments:
-                        self.bot.mediaManager.scheduleCache(attachment.url)
+                    for attachmentUrl, _ in collectAttachments(msg):
+                        self.bot.mediaManager.scheduleCache(attachmentUrl)
                     if len(saveBatch) >= config.scanChunkSize:
                         await self.flushBatch(channel, saveBatch)
 
@@ -361,8 +350,8 @@ class StartupScanner:
                     "updatedAt": self.bot.databaseManager.nextStamp()
                 })
             )
-            for attachment in msg.attachments:
-                self.bot.mediaManager.scheduleCache(attachment.url)
+            for attachmentUrl, _ in collectAttachments(msg):
+                self.bot.mediaManager.scheduleCache(attachmentUrl)
             await self.bot.logDispatcher.enqueueLogAction({
                 "logType": "offlineEdit",
                 "channelId": msg.channel.id,
