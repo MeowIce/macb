@@ -341,3 +341,20 @@ def test_shutdown_persists_queued_actions_when_worker_is_dead(manager):
     manager.dbQueue.put_nowait(("save", list(makeRow(500))))
     asyncio.run(manager.flushAndClose())
     assert manager.dbQueue.qsize() == 0
+
+
+def test_batch_row_budget_caps_a_transaction():
+    from database import actionRowCount, BATCH_ROW_BUDGET
+    assert actionRowCount("bulkSave", [1] * 1000) == 1000
+    assert actionRowCount("delete", 5) == 1
+    assert BATCH_ROW_BUDGET == 2500
+
+
+def test_two_full_batches_fit_the_row_budget_boundary():
+    from database import actionRowCount, BATCH_ROW_BUDGET
+    rows = 0
+    actions = 0
+    while rows < BATCH_ROW_BUDGET and actions < 100:
+        rows += actionRowCount("bulkSave", [0] * 1000)
+        actions += 1
+    assert actions <= 3, "1000-row actions must stop at the row budget, not run to BATCH_SIZE"

@@ -11,7 +11,17 @@ logger = logging.getLogger("MacbLogger")
 DEAD_LETTER_MAX_ATTEMPTS = 3
 DB_SPOOL_PATH = os.path.join(config.baseDir, "db_dead_letters_spool.jsonl")
 BATCH_SIZE = 100
+BATCH_ROW_BUDGET = 2500
 BATCH_PROGRESS_INTERVAL = 20
+
+
+def actionRowCount(actionType, actionData):
+    if actionType in ("bulkSave", "bulkUpdateOffline", "bulkDelete"):
+        try:
+            return len(actionData)
+        except TypeError:
+            return 1
+    return 1
 UPDATABLE_FIELDS = frozenset({
     "content", "attachments", "stickers", "embeds", "replyReference",
     "contentTypes", "authorName", "authorDisplayName", "authorGlobalName",
@@ -126,11 +136,21 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE channelScanState ADD COLUMN resumeBeforeId INTEGER DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
+            try:
+                cursor.execute("ALTER TABLE channelScanState ADD COLUMN lastSeenMessageId INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                cursor.execute("ALTER TABLE channelScanState ADD COLUMN lastCheckAt REAL DEFAULT 0.0")
+            except sqlite3.OperationalError:
+                pass
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS channelScanState (
                     channelId INTEGER PRIMARY KEY,
                     lastFullSweepAt REAL DEFAULT 0.0,
-                    resumeBeforeId INTEGER DEFAULT 0
+                    resumeBeforeId INTEGER DEFAULT 0,
+                    lastSeenMessageId INTEGER DEFAULT 0,
+                    lastCheckAt REAL DEFAULT 0.0
                 )
             """)
             self.writeConn.commit()
@@ -444,14 +464,19 @@ class DatabaseManager:
                             self.bot.watchdog.feedHeartbeat("DatabaseWorker")
                         continue
 
-                while len(trackedItems) < BATCH_SIZE:
+                rowBudget = 0
+                for _, firstItem in trackedItems:
+                    rowBudget += actionRowCount(firstItem[0], firstItem[1])
+                while len(trackedItems) < BATCH_SIZE and rowBudget < BATCH_ROW_BUDGET:
                     try:
-                        trackedItems.append(("retry", self.retryQueue.get_nowait()))
+                        candidate = ("retry", self.retryQueue.get_nowait())
                     except asyncio.QueueEmpty:
                         try:
-                            trackedItems.append(("db", self.dbQueue.get_nowait()))
+                            candidate = ("db", self.dbQueue.get_nowait())
                         except asyncio.QueueEmpty:
                             break
+                    rowBudget += actionRowCount(candidate[1][0], candidate[1][1])
+                    trackedItems.append(candidate)
 
                 for qName, item in trackedItems:
                     nextAttempts = item[2] if qName == "retry" and len(item) == 3 else 0
@@ -647,10 +672,13 @@ class DatabaseManager:
         try:
             conn = self.getReadConnection()
             cursor = conn.cursor()
-            cursor.execute("SELECT channelId, lastFullSweepAt, COALESCE(resumeBeforeId, 0) FROM channelScanState")
+            cursor.execute(
+                "SELECT channelId, lastFullSweepAt, COALESCE(resumeBeforeId, 0), COALESCE(lastSeenMessageId, 0), "
+                "COALESCE(lastCheckAt, 0.0) FROM channelScanState"
+            )
             rows = cursor.fetchall()
             cursor.close()
-            return {row[0]: (row[1], row[2]) for row in rows}
+            return {row[0]: (row[1], row[2], row[3], row[4]) for row in rows}
         except Exception as ex:
             logger.error(f"Error reading channel scan state: {str(ex)}")
             return {}
@@ -661,9 +689,11 @@ class DatabaseManager:
     def _writeChannelScanStates(self, entries):
         cursor = self.writeConn.cursor()
         cursor.executemany(
-            "INSERT INTO channelScanState (channelId, lastFullSweepAt, resumeBeforeId) VALUES (?, ?, ?) "
+            "INSERT INTO channelScanState (channelId, lastFullSweepAt, resumeBeforeId, lastSeenMessageId, lastCheckAt) "
+            "VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(channelId) DO UPDATE SET lastFullSweepAt = excluded.lastFullSweepAt, "
-            "resumeBeforeId = excluded.resumeBeforeId",
+            "resumeBeforeId = excluded.resumeBeforeId, lastSeenMessageId = excluded.lastSeenMessageId, "
+            "lastCheckAt = excluded.lastCheckAt",
             entries
         )
         self.writeConn.commit()

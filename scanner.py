@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import config
 from localization import getLocaleString
 from build_info import describeBuild
@@ -23,6 +23,9 @@ RECENT_WINDOW_LIMIT = 100
 HISTORY_PAGE_SIZE = 200
 MAX_MESSAGES_PER_CHANNEL_SCAN = config.maxMessagesPerChannelScan
 MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
+MAX_SCAN_WORKERS = 40
+ARCHIVED_THREAD_SCAN_DAYS = config.archivedThreadScanDays
+DELTA_RECONCILE_INTERVAL_SECONDS = 6 * 3600
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
@@ -95,12 +98,18 @@ class StartupScanner:
                     seenThreads.add(thread.id)
             except Exception:
                 continue
+        cutoff = datetime.now(timezone.utc) - timedelta(days=ARCHIVED_THREAD_SCAN_DAYS)
+        skippedArchived = 0
         for parent in containers:
             try:
                 archivedCount = 0
                 async for thread in parent.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
                     archivedCount += 1
                     if thread.id in seenThreads:
+                        continue
+                    archiveTimestamp = getattr(thread, "archive_timestamp", None)
+                    if archiveTimestamp is not None and archiveTimestamp < cutoff:
+                        skippedArchived += 1
                         continue
                     if thread.permissions_for(guild.me).read_message_history:
                         scanTargets.append(thread)
@@ -112,6 +121,11 @@ class StartupScanner:
                     )
             except Exception as threadEx:
                 logger.debug(f"Archived thread listing skipped for channel {parent.id}: {str(threadEx)}")
+        if skippedArchived:
+            logger.info(
+                f"Skipped {skippedArchived} archived threads older than {ARCHIVED_THREAD_SCAN_DAYS} days "
+                "(raising ARCHIVED_THREAD_SCAN_DAYS includes them again)"
+            )
         return scanTargets
 
     async def executeScan(self, guild):
@@ -141,6 +155,7 @@ class StartupScanner:
         textChannels = await self.collectChannels(guild)
         self.bot.totalCachedMessages = 0
         self.bot.currentBootScanned = 0
+        self.bot.skippedChannels = 0
         self.totalChannels = len(textChannels)
         threadCount = sum(1 for ch in textChannels if isinstance(ch, discord.Thread))
         scannable = sum(1 for ch in textChannels if hasattr(ch, "history"))
@@ -159,7 +174,7 @@ class StartupScanner:
             channelQueue.put_nowait(channel)
 
         scanSemaphore = asyncio.Semaphore(config.maxParallelScans)
-        workerCount = max(1, min(config.maxParallelScans, 28))
+        workerCount = max(1, min(config.maxParallelScans, MAX_SCAN_WORKERS))
         scanDoneEvent = asyncio.Event()
 
         async def progressTicker():
@@ -215,6 +230,8 @@ class StartupScanner:
         await self.bot.updateBotPresence(self.bot.totalCachedMessages)
 
         print(getLocaleString("scanCompleteFirstStr" if isFirstScan else "scanCompleteSyncStr", count=self.bot.currentBootScanned, time=self.bot.totalScanTimeStr))
+        if getattr(self.bot, "skippedChannels", 0):
+            print(f"Skipped {self.bot.skippedChannels} unchanged channels without any API request")
         oldestDateText = self.bot.globalOldestDate.astimezone().strftime("%d/%m/%Y %H:%M:%S") if self.bot.globalOldestDate else getLocaleString("empty")
         print(getLocaleString("oldestMsgStr", date=oldestDateText))
         print()
@@ -234,12 +251,25 @@ class StartupScanner:
                 logger.debug(f"Skipping non-scannable channel type {type(channel).__name__} ({channel.id})")
                 return
             scanStates = await asyncio.to_thread(self.bot.databaseManager.getChannelScanStates)
-            lastSweep, resumeBeforeId = scanStates.get(channel.id, (0.0, 0))
+            lastSweep, resumeBeforeId, lastSeenMessageId, lastCheckAt = scanStates.get(channel.id, (0.0, 0, 0, 0.0))
             # a channel with no cached row yet has never been scanned: read its full history once,
             # then only the delta. The 24h sweep is what re-checks old rows for edits/deletes.
             neverScanned = maxLocalId is None
             doFullSweep = neverScanned or (time.time() - lastSweep) >= FULL_SWEEP_INTERVAL_SECONDS
             scanStartedAt = time.time()
+            currentLastMessageId = getattr(channel, "last_message_id", None) or 0
+            # shortcut: an unchanged channel skips requests until its next reconciliation window, so a
+            # deletion or edit that happened while offline is still found without reading the whole channel
+            reconcileDue = (time.time() - lastCheckAt) >= DELTA_RECONCILE_INTERVAL_SECONDS
+            if (
+                not doFullSweep
+                and not reconcileDue
+                and lastSeenMessageId
+                and currentLastMessageId
+                and currentLastMessageId == lastSeenMessageId
+            ):
+                self.bot.skippedChannels = getattr(self.bot, "skippedChannels", 0) + 1
+                return
             truncated = False
             resumeCursor = resumeBeforeId if doFullSweep and resumeBeforeId else 0
             fetchedIds = set()
@@ -304,12 +334,13 @@ class StartupScanner:
                 self.bot.hourlyEditedMessages += len(offlineEdits)
                 self.bot.totalEditedMessages += len(offlineEdits)
 
-            if doFullSweep:
-                nextSweepAt = lastSweep if truncated else time.time()
-                await self.bot.databaseManager.saveChannelScanStates(
-                    [(channel.id, nextSweepAt, resumeCursor if truncated else 0)]
-                )
+            nextSweepAt = (time.time() if not truncated else lastSweep) if doFullSweep else lastSweep
+            reconciled = True
             if maxLocalId is None:
+                await self.bot.databaseManager.saveChannelScanStates(
+                    [(channel.id, nextSweepAt, resumeCursor if truncated else 0,
+                      currentLastMessageId or lastSeenMessageId, time.time())]
+                )
                 return
 
             pendingDeletes = []
@@ -320,7 +351,8 @@ class StartupScanner:
                 )
                 if rows is None:
                     logger.critical(f"Could not read cached rows for channel {channel.id}; skipping delete reconciliation")
-                    return
+                    reconciled = False
+                    break
                 if not rows:
                     break
                 for row in rows:
@@ -347,6 +379,11 @@ class StartupScanner:
                     await self.dispatchDeleteBatch(channel, pendingDeletes)
                     pendingDeletes = []
             await self.dispatchDeleteBatch(channel, pendingDeletes)
+            await self.bot.databaseManager.saveChannelScanStates(
+                [(channel.id, nextSweepAt, resumeCursor if truncated else 0,
+                  (currentLastMessageId or lastSeenMessageId) if reconciled else lastSeenMessageId,
+                  time.time() if reconciled else lastCheckAt)]
+            )
         except discord.Forbidden:
             logger.warning(f"Forbidden to read history for channel {channel.id}; skipping scan")
         except Exception as scanEx:

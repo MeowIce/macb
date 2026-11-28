@@ -417,6 +417,7 @@ class BotEvents:
                 f"**{getLocaleString('startupScanSection')}**\n"
                 f"• **{getLocaleString('progressField')}:** {scanCompleted}/{scanTotal} ({scanPercent:.1f}%)\n"
                 f"• **{getLocaleString('bootScannedField')}:** {self.bot.currentBootScanned:,}\n"
+                f"• **{getLocaleString('skippedChannelsField')}:** {getattr(self.bot, 'skippedChannels', 0):,}\n"
                 f"• **{getLocaleString('scanTimeField')}:** {totalScanTimeStr}\n"
                 f"• **{getLocaleString('oldestMsgField')}:** {oldestDateStr}\n\n"
                 f"**{getLocaleString('serverStats')}**\n"

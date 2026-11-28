@@ -88,13 +88,18 @@ class StubDb:
         raw = self.__dict__.setdefault("scanStates", {})
         normalized = {}
         for key, value in raw.items():
-            normalized[key] = value if isinstance(value, tuple) else (value, 0)
+            if isinstance(value, tuple):
+                padded = tuple(value) + (0,) * (4 - len(value))
+                normalized[key] = padded[:4]
+            else:
+                normalized[key] = (value, 0, 0, 0.0)
         return normalized
 
     async def saveChannelScanStates(self, entries):
         store = self.__dict__.setdefault("scanStates", {})
         for entry in entries:
-            store[entry[0]] = (entry[1], entry[2] if len(entry) > 2 else 0)
+            padded = tuple(entry) + (0,) * (5 - len(entry))
+            store[entry[0]] = padded[1:5]
 
     def getOldestMessageDate(self):
         return None
@@ -654,3 +659,210 @@ def test_startup_log_reports_scannable_count(stubBot, caplog):
     with caplog.at_level(logging.INFO, logger="MacbLogger"):
         asyncio.run(StartupScanner(stubBot).executeScan(guild))
     assert "scannable" in caplog.text
+
+
+def test_unchanged_channel_skips_all_history_requests(stubBot):
+    requests = []
+
+    class Chan:
+        id = 800
+        last_message_id = 5555
+        archived = False
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            requests.append(kw)
+            raise AssertionError("history must not be called for an unchanged channel")
+
+    stubBot.databaseManager.scanStates = {800: (time.time() - 60, 0, 5555, time.time() - 60)}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
+    assert requests == []
+
+
+def test_changed_channel_scans_normally(stubBot):
+    requests = []
+
+    class Chan:
+        id = 801
+        last_message_id = 9999
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            requests.append(kw)
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    stubBot.databaseManager.scanStates = {801: (time.time() - 60, 0, 5555, time.time() - 60)}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
+    assert requests, "history must be requested when last_message_id moved"
+
+
+def test_archived_threads_older_than_cutoff_are_skipped(stubBot):
+    import datetime as dt
+
+    class OldThread:
+        id = 810
+        archive_timestamp = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=365)
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+
+    class Parent:
+        id = 811
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class It:
+                def __aiter__(self):
+                    async def g():
+                        yield OldThread()
+                    return g()
+            return It()
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    guild = SimpleNamespace(text_channels=[Parent()], forums=[], threads=[], me=SimpleNamespace())
+    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
+    assert [t.id for t in targets] == [811]
+
+
+def test_skip_window_expires_after_reconcile_interval(stubBot):
+    requests = []
+
+    class Chan:
+        id = 802
+        last_message_id = 5555
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            requests.append(kw)
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    import scanner as scannerModule
+    stubBot.databaseManager.scanStates = {
+        802: (time.time() - 60, 0, 5555, time.time() - scannerModule.DELTA_RECONCILE_INTERVAL_SECONDS - 1)
+    }
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
+    assert requests, "a due reconciliation must read history even when last_message_id is unchanged"
+
+
+def test_skip_does_not_double_count_completed_channels(stubBot):
+    class Chan:
+        id = 803
+        last_message_id = 5555
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            raise AssertionError("must skip")
+
+    stubBot.databaseManager.scanStates = {803: (time.time() - 60, 0, 5555, time.time() - 60)}
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(Chan(), 5555))
+    assert scanner.channelsCompleted == 1
+
+
+def test_partial_scan_refreshes_last_check(stubBot):
+    class Chan:
+        id = 804
+        last_message_id = 6000
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    staleCheck = time.time() - 7 * 3600
+    stubBot.databaseManager.scanStates = {804: (time.time() - 60, 0, 5555, staleCheck)}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
+    stored = stubBot.databaseManager.scanStates[804]
+    assert stored[3] > staleCheck + 60
+
+
+def test_second_boot_after_partial_scan_skips_requests(stubBot):
+    calls = []
+
+    class Chan:
+        id = 805
+        last_message_id = 6000
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            calls.append(kw)
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    stubBot.databaseManager.scanStates = {805: (time.time() - 60, 0, 5555, time.time() - 60)}
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(Chan(), 5555))
+    assert calls, "first boot scans the delta"
+    calls.clear()
+    asyncio.run(scanner.scanChannelAdaptive(Chan(), 5555))
+    assert calls == [], "second boot skips because last_message_id and lastCheckAt are current"
+
+
+def test_bot_authored_last_message_still_skips(stubBot):
+    class Chan:
+        id = 806
+        last_message_id = 7777
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            raise AssertionError("must skip: last_message_id unchanged and reconcile not due")
+
+    stubBot.databaseManager.scanStates = {806: (time.time() - 60, 0, 7777, time.time() - 60)}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 7000))
+    assert True
+
+
+def test_failed_delete_reconcile_keeps_watermark_stale(stubBot):
+    class Chan:
+        id = 807
+        last_message_id = 6000
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    staleCheck = time.time() - 3600
+    stubBot.databaseManager.scanStates = {807: (time.time() - 60, 0, 5555, staleCheck)}
+
+    def failingRows(*args, **kwargs):
+        return None
+
+    stubBot.databaseManager.getChannelRowsAfter = failingRows
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
+    stored = stubBot.databaseManager.scanStates[807]
+    assert stored[2] == 5555, "watermark must not advance when reconciliation failed"
+    assert stored[3] == staleCheck, "check time must not advance when reconciliation failed"
