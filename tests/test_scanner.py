@@ -517,3 +517,55 @@ def test_truncated_channel_is_not_marked_complete(stubBot):
         assert state[0] == 0 and state[1] > 0
     finally:
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
+
+
+def test_forum_channels_are_not_scan_targets(stubBot):
+    import config as configModule
+
+    class FakeForum:
+        id = 900
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class Empty:
+                def __aiter__(self):
+                    async def gen():
+                        if False:
+                            yield None
+                    return gen()
+            return Empty()
+
+    class FakeText:
+        id = 901
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class Empty:
+                def __aiter__(self):
+                    async def gen():
+                        if False:
+                            yield None
+                    return gen()
+            return Empty()
+
+    guild = SimpleNamespace(
+        text_channels=[FakeText()], forums=[FakeForum()], threads=[], me=SimpleNamespace()
+    )
+    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
+    ids = [ch.id for ch in targets]
+    assert 901 in ids
+    assert 900 not in ids
+
+
+def test_scan_skips_channel_without_history(stubBot):
+    called = []
+
+    class NoHistory:
+        id = 950
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(NoHistory(), None))
+    assert scanner.channelsCompleted == 1
+    assert stubBot.databaseManager.saved == []

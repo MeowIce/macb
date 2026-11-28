@@ -76,44 +76,42 @@ class StartupScanner:
 
     async def collectChannels(self, guild):
         skipIds = {config.logChannelId}
-        channels = [
+        textChannels = [
             ch for ch in guild.text_channels
             if ch.id not in skipIds and ch.permissions_for(guild.me).read_message_history
         ]
-        for forum in getattr(guild, "forums", []):
-            try:
-                if forum.permissions_for(guild.me).read_message_history:
-                    channels.append(forum)
-            except Exception:
-                continue
+        forums = [
+            forum for forum in getattr(guild, "forums", [])
+            if forum.permissions_for(guild.me).read_message_history
+        ]
+        containers = textChannels + forums
+        scanTargets = list(textChannels)
         seenThreads = set()
         for thread in guild.threads:
             try:
                 if thread.permissions_for(guild.me).read_message_history:
-                    channels.append(thread)
+                    scanTargets.append(thread)
                     seenThreads.add(thread.id)
             except Exception:
                 continue
-        for channel in list(channels):
-            if not hasattr(channel, "archived_threads"):
-                continue
+        for parent in containers:
             try:
                 archivedCount = 0
-                async for thread in channel.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
+                async for thread in parent.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
                     archivedCount += 1
                     if thread.id in seenThreads:
                         continue
                     if thread.permissions_for(guild.me).read_message_history:
-                        channels.append(thread)
+                        scanTargets.append(thread)
                         seenThreads.add(thread.id)
                 if archivedCount >= MAX_ARCHIVED_THREADS_PER_CHANNEL:
                     logger.warning(
                         f"Archived thread listing hit the {MAX_ARCHIVED_THREADS_PER_CHANNEL}-thread cap for channel "
-                        f"{channel.id}; older archived threads are not indexed (raise MAX_ARCHIVED_THREADS_PER_CHANNEL if needed)"
+                        f"{parent.id}; older archived threads are not indexed (raise MAX_ARCHIVED_THREADS_PER_CHANNEL if needed)"
                     )
             except Exception as threadEx:
-                logger.debug(f"Archived thread listing skipped for channel {channel.id}: {str(threadEx)}")
-        return channels
+                logger.debug(f"Archived thread listing skipped for channel {parent.id}: {str(threadEx)}")
+        return scanTargets
 
     async def executeScan(self, guild):
         startTime = time.perf_counter()
@@ -224,7 +222,8 @@ class StartupScanner:
 
     async def scanChannelAdaptive(self, channel, maxLocalId):
         try:
-            if getattr(channel, "archived", False) and not hasattr(channel, "history"):
+            if not hasattr(channel, "history"):
+                logger.debug(f"Skipping non-scannable channel type {type(channel).__name__} ({channel.id})")
                 return
             scanStates = await asyncio.to_thread(self.bot.databaseManager.getChannelScanStates)
             lastSweep, resumeBeforeId = scanStates.get(channel.id, (0.0, 0))
