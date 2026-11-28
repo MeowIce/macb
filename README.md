@@ -19,12 +19,12 @@ Languages: [[Tiếng Việt]](https://github.com/MeowIce/macb/blob/main/README_v
 * **SQLite WAL Architecture** - Uses dedicated read and write connections with WAL mode to support concurrent database operations efficiently.
 * **Delta-Based Startup Scan** - Only scans channels that have changed since the previous shutdown, dramatically reducing startup time on large servers.
 * **Batch Database Writes** - Buffers and commits messages in large batches to minimize disk I/O and maximize throughput.
-* **Memory Efficient** - Maintains under **80 MB RAM** usage even after indexing tens of thousands of messages.
+* **Memory Efficient** - SQLite caches and scan buffers are bounded; real usage depends on parallel scans and attachment size (`MAX_PARALLEL_SCANS`, `MAX_PAYLOAD_BYTES_LIMIT`).
 * **Designed for Large Communities** - Optimized to process large Discord servers with minimal CPU, memory, and database overhead.
 
 ### Administration & Reliability
 * **Slash Commands** - Displays live uptime, database statistics, indexed message count, RAM usage, scan duration, and server information.
-* **Startup Log Batching** - Groups thousands of offline edits and deletions into compact batch reports, reducing Discord REST requests by over **95%** and virtually eliminating HTTP 429 rate limits.
+* **Controlled Startup Logging** - Offline edits and deletes are replayed in order, respecting the log queue and falling back to a dead-letter queue when Discord rate-limits (retained for up to 30 days or five replay attempts).
 * **Scheduled Activity Reports** - Automatically sends hourly or daily moderation summaries to your configured log channel.
 * **Multi-language Support** - Supports both English (`en`) and Vietnamese (`vi`) through a single configuration option.
 * **Health Watchdog** - Continuously monitors background workers and automatically recovers stalled tasks for stable 24/7 operation.

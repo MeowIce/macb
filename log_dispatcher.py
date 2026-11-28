@@ -4,13 +4,32 @@ import io
 import logging
 import time
 import json
-import collections
 import aiohttp
 from datetime import datetime
 import config
 from localization import getLocaleString
 
 logger = logging.getLogger("MacbLogger")
+
+MAX_COMPONENT_TEXT = 4000
+MAX_FILES_PER_MESSAGE = 10
+REPLAY_LEASE_SECONDS = 900.0
+DEAD_LETTER_MAX_ATTEMPTS = 5
+DLQ_RETENTION_SECONDS = 30 * 24 * 3600
+
+
+def escapeFence(text):
+    if not text:
+        return ""
+    return text.replace("```", "`\u200b``")
+
+
+def cleanUrlForLog(urlStr):
+    if not urlStr:
+        return ""
+    base = urlStr.split("?")[0]
+    return base.rsplit("/", 1)[-1] or "attachment"
+
 
 def determineMessageType(content, contentTypesRaw):
     hasText = bool(content and str(content).strip())
@@ -20,17 +39,14 @@ def determineMessageType(content, contentTypesRaw):
         cTypes = json.loads(contentTypesRaw)
     except Exception:
         cTypes = []
-    if not cTypes:
+    if not isinstance(cTypes, list) or not cTypes:
         return getLocaleString("text")
     mTypes = []
     for ct in cTypes:
-        if not ct:
+        if not isinstance(ct, str) or not ct:
             mTypes.append(getLocaleString("attachment"))
         elif "image" in ct:
-            if "gif" in ct:
-                mTypes.append(getLocaleString("gif"))
-            else:
-                mTypes.append(getLocaleString("image"))
+            mTypes.append(getLocaleString("gif") if "gif" in ct else getLocaleString("image"))
         elif "video" in ct:
             mTypes.append(getLocaleString("video"))
         else:
@@ -40,41 +56,106 @@ def determineMessageType(content, contentTypesRaw):
         if m not in uniqueMTypes:
             uniqueMTypes.append(m)
     mediaStr = ", ".join(uniqueMTypes)
-    if hasText:
-        return getLocaleString("textMedia", mediaStr=mediaStr)
-    return getLocaleString("mediaOnly", mediaStr=mediaStr)
+    return getLocaleString("textMedia", mediaStr=mediaStr) if hasText else getLocaleString("mediaOnly", mediaStr=mediaStr)
+
+
+def describeChangedFields(changedFields):
+    if not changedFields:
+        return ""
+    mapping = {
+        "attachments": getLocaleString("editFieldAttachment"),
+        "reply": getLocaleString("editFieldReply"),
+        "embeds": getLocaleString("editFieldEmbeds"),
+        "stickers": getLocaleString("editFieldStickers")
+    }
+    labels = [mapping.get(field, field) for field in changedFields if field != "content"]
+    if not labels:
+        return ""
+    return getLocaleString("editFieldsChanged", fields=", ".join(labels))
+
+
+def buildFilePayload(filename, fileBytes):
+    return (filename, io.BytesIO(fileBytes))
+
+
+def guessExtension(contentType, url):
+    if contentType:
+        ct = contentType.lower()
+        for key, ext in (("gif", "gif"), ("jpeg", "jpg"), ("jpg", "jpg"), ("webp", "webp"), ("png", "png"),
+                         ("quicktime", "mov"), ("mp4", "mp4"), ("webm", "webm")):
+            if key in ct:
+                return ext
+    urlPart = (url or "").lower().split("?")[0]
+    for ext in (".gif", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mkv"):
+        if urlPart.endswith(ext):
+            return ext.lstrip(".")
+    return "bin"
+
+
+def isRenderableImage(contentType, extension):
+    if contentType and contentType.lower().startswith("image/"):
+        return "svg" not in contentType.lower()
+    return extension in ("gif", "png", "jpg", "jpeg", "webp")
+
+
+def uniqueFilename(name, usedNames):
+    candidate = name
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    index = 1
+    while candidate in usedNames:
+        candidate = f"{stem}_{index}.{ext}" if dot else f"{name}_{index}"
+        index += 1
+    usedNames.add(candidate)
+    return candidate
+
 
 class LogDispatcher:
     def __init__(self, bot, metricsTracker=None):
         self.bot = bot
-        self.logQueue = asyncio.Queue(maxsize=config.maxLogQueueSize)
+        self.logQueue = asyncio.Queue(maxsize=max(1, config.maxLogQueueSize))
         self.downloadSemaphore = asyncio.Semaphore(config.maxParallelDownloads)
         self.metricsTracker = metricsTracker
         self.workerTasks = []
         self.replayTask = None
+        self.logChannelId = None
+        self.spoolPath = f"{config.baseDir}/log_dead_letters_spool.jsonl"
 
     def startLoops(self, loop):
         aliveWorkers = [task for task in self.workerTasks if not task.done()]
         if not aliveWorkers:
             self.workerTasks = [loop.create_task(self.logConsumerWorker()) for _ in range(config.logConsumerWorkersCount)]
+            for task in self.workerTasks:
+                task.add_done_callback(self._onWorkerDone)
         if self.replayTask is None or self.replayTask.done():
             self.replayTask = loop.create_task(self.replayWorker())
 
     def startWorkers(self, loop):
         self.startLoops(loop)
 
+    def _onWorkerDone(self, task):
+        if task.cancelled():
+            return
+        ex = task.exception()
+        if ex:
+            logger.error(f"Log consumer worker stopped with error: {str(ex)}", exc_info=ex)
+
+    def _writeSpoolEntry(self, spoolEntry):
+        with open(self.spoolPath, "a", encoding="utf-8") as spoolFile:
+            spoolFile.write(json.dumps(spoolEntry, ensure_ascii=False) + "\n")
+
     async def persistLogDeadLetter(self, actionPayload, errorMsg):
         persisted = False
         try:
             dbMgr = getattr(self.bot, "databaseManager", None)
-            if dbMgr and dbMgr.writeConn:
+            if dbMgr and dbMgr.writeConn and dbMgr.isReady:
                 async with dbMgr.writeLock:
                     cursor = dbMgr.writeConn.cursor()
                     logType = actionPayload.get("logType", "unknown")
-                    payloadStr = json.dumps(actionPayload)
                     cursor.execute(
                         "INSERT INTO logDeadLetters (logType, payload, attempts, lastError, createdAt) VALUES (?, ?, ?, ?, ?)",
-                        (logType, payloadStr, actionPayload.get("attempts", 1), str(errorMsg), time.time())
+                        (logType, json.dumps(actionPayload), actionPayload.get("attempts", 1), str(errorMsg), time.time())
                     )
                     dbMgr.writeConn.commit()
                     cursor.close()
@@ -94,8 +175,7 @@ class LogDispatcher:
                     "lastError": str(errorMsg),
                     "createdAt": time.time()
                 }
-                with open("log_dead_letters_spool.jsonl", "a", encoding="utf-8") as f:
-                    f.write(json.dumps(spoolEntry, ensure_ascii=False) + "\n")
+                await asyncio.to_thread(self._writeSpoolEntry, spoolEntry)
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLettered()
                 logger.critical(f"Spooled dead-letter log payload to disk: {actionPayload.get('logType', 'unknown')}")
@@ -105,19 +185,17 @@ class LogDispatcher:
                 logger.critical(f"Disk spool fallback failed for log dead letter: {str(spoolEx)}")
 
     async def replayDeadLetters(self, limit=20):
-        replayedCount = 0
         dbMgr = getattr(self.bot, "databaseManager", None)
         if not dbMgr or not dbMgr.writeConn or not dbMgr.isReady:
             return 0
-        rows = []
         nowTime = time.time()
-        leaseExpiry = nowTime - 60.0
+        leaseExpiry = nowTime - REPLAY_LEASE_SECONDS
         try:
             async with dbMgr.writeLock:
                 cursor = dbMgr.writeConn.cursor()
                 cursor.execute(
-                    "SELECT id, logType, payload, attempts FROM logDeadLetters WHERE claimedAt < ? AND attempts < 5 ORDER BY id ASC LIMIT ?",
-                    (leaseExpiry, limit)
+                    "SELECT id, logType, payload, attempts FROM logDeadLetters WHERE claimedAt < ? AND attempts < ? ORDER BY id ASC LIMIT ?",
+                    (leaseExpiry, DEAD_LETTER_MAX_ATTEMPTS, limit)
                 )
                 rows = cursor.fetchall()
                 if rows:
@@ -125,40 +203,54 @@ class LogDispatcher:
                     placeholders = ", ".join(["?"] * len(claimedIds))
                     cursor.execute(f"UPDATE logDeadLetters SET claimedAt = ? WHERE id IN ({placeholders})", [nowTime] + claimedIds)
                     dbMgr.writeConn.commit()
+                cursor.execute("DELETE FROM logDeadLetters WHERE createdAt < ?", (nowTime - DLQ_RETENTION_SECONDS,))
+                dbMgr.writeConn.commit()
                 cursor.close()
         except Exception as readEx:
             logger.error(f"Error reading log dead letters for replay: {str(readEx)}")
             return 0
 
+        replayedCount = 0
         for rowId, logType, payloadStr, attempts in rows:
             try:
-                payload = json.loads(payloadStr)
-                await self.executeLogPipeline(payload)
-                async with dbMgr.writeLock:
-                    cursor = dbMgr.writeConn.cursor()
-                    cursor.execute("DELETE FROM logDeadLetters WHERE id = ?", (rowId,))
-                    dbMgr.writeConn.commit()
-                    cursor.close()
-                replayedCount += 1
-                await asyncio.sleep(1.0)
+                await self.executeLogPipeline(json.loads(payloadStr))
+            except asyncio.CancelledError:
+                raise
             except Exception as replayErr:
                 logger.warning(f"Replaying dead letter {rowId} failed: {str(replayErr)}")
-                try:
-                    async with dbMgr.writeLock:
-                        cursor = dbMgr.writeConn.cursor()
-                        cursor.execute("UPDATE logDeadLetters SET attempts = attempts + 1, lastError = ?, claimedAt = 0.0 WHERE id = ?", (str(replayErr), rowId))
-                        dbMgr.writeConn.commit()
-                        cursor.close()
-                except Exception:
-                    pass
+                await self._updateDeadLetterAttempt(rowId, replayErr)
                 await asyncio.sleep(2.0)
+                continue
+            await self._deleteDeadLetter(rowId)
+            replayedCount += 1
+            await asyncio.sleep(1.0)
         return replayedCount
+
+    async def _deleteDeadLetter(self, rowId):
+        dbMgr = self.bot.databaseManager
+        async with dbMgr.writeLock:
+            cursor = dbMgr.writeConn.cursor()
+            cursor.execute("DELETE FROM logDeadLetters WHERE id = ?", (rowId,))
+            dbMgr.writeConn.commit()
+            cursor.close()
+
+    async def _updateDeadLetterAttempt(self, rowId, error):
+        dbMgr = self.bot.databaseManager
+        try:
+            async with dbMgr.writeLock:
+                cursor = dbMgr.writeConn.cursor()
+                cursor.execute("UPDATE logDeadLetters SET attempts = attempts + 1, lastError = ?, claimedAt = 0.0 WHERE id = ?", (str(error), rowId))
+                dbMgr.writeConn.commit()
+                cursor.close()
+        except Exception as ex:
+            logger.error(f"Failed to update dead letter {rowId}: {str(ex)}")
 
     async def replayWorker(self):
         while True:
             try:
                 await asyncio.sleep(300)
-                if self.logQueue.qsize() < int(config.maxLogQueueSize * 0.20):
+                threshold = max(1, int(self.logQueue.maxsize * 0.20))
+                if self.logQueue.qsize() < threshold:
                     await self.replayDeadLetters(limit=10)
             except asyncio.CancelledError:
                 break
@@ -173,7 +265,7 @@ class LogDispatcher:
                 self.metricsTracker.updateLogQueue(self.logQueue.qsize())
             return True
         except asyncio.TimeoutError:
-            logger.warning("Log queue is full; operation timed out.")
+            logger.warning("Log queue is full; operation timed out")
             if self.metricsTracker:
                 self.metricsTracker.incrementQueueDropped()
             await self.persistLogDeadLetter(actionPayload, "log queue full timeout")
@@ -193,21 +285,18 @@ class LogDispatcher:
                     actionPayload = await asyncio.wait_for(self.logQueue.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     continue
-                startTime = time.perf_counter()
                 try:
                     await self.executeLogPipeline(actionPayload)
                     if self.metricsTracker:
-                        self.metricsTracker.recordSendLatency(time.perf_counter() - startTime)
                         self.metricsTracker.updateLogQueue(self.logQueue.qsize())
+                except asyncio.CancelledError:
+                    raise
                 except Exception as pipelineError:
                     logger.error(f"Error in log pipeline: {str(pipelineError)}", exc_info=True)
-                    if actionPayload:
-                        await self.persistLogDeadLetter(actionPayload, pipelineError)
+                    await self.persistLogDeadLetter(actionPayload, pipelineError)
                 finally:
                     self.logQueue.task_done()
             except asyncio.CancelledError:
-                if actionPayload is not None:
-                    self.logQueue.task_done()
                 break
             except Exception as workerError:
                 logger.error(f"Error in log consumer worker: {str(workerError)}", exc_info=True)
@@ -217,26 +306,32 @@ class LogDispatcher:
         logType = payload.get("logType")
         channelId = payload.get("channelId")
         if logType in ("singleDelete", "offlineDelete"):
-            msgDataList = [payload["messageData"]]
-            preloadedReplies = await self.preloadReplyCache(msgDataList)
+            preloadedReplies = await self.preloadReplyCache([payload["messageData"]])
             await self.processSingleDeletePipeline(channelId, payload["messageData"], preloadedReplies)
         elif logType == "bulkDeleteEvent":
             await self.processBulkDeletePipeline(channelId, payload["messagesList"], payload["reason"])
         elif logType in ("singleEdit", "offlineEdit"):
             await self.processSingleEditPipeline(payload)
+        else:
+            raise ValueError(f"Unknown log type: {logType!r}")
 
     async def preloadReplyCache(self, messagesList):
         replyIds = []
         for m in messagesList:
-            if m.get("replyReference") and m["replyReference"].get("messageId"):
+            replyEntry = m.get("replyReference") or {}
+            if replyEntry.get("messageId"):
+                replyIds.append(replyEntry["messageId"])
+        for m in messagesList:
+            if not m.get("replyContent") and (m.get("replyReference") or {}).get("messageId"):
                 replyIds.append(m["replyReference"]["messageId"])
         if not replyIds:
             return {}
-        replyIds = list(set(replyIds))
-        return await asyncio.to_thread(self.bot.databaseManager.getMessagesBulk, replyIds)
+        return await asyncio.to_thread(self.bot.databaseManager.getMessagesBulk, list(set(replyIds)))
 
     async def downloadAttachmentSafe(self, url):
         async with self.downloadSemaphore:
+            if getattr(self.bot, "watchdog", None):
+                self.bot.watchdog.feedHeartbeat("LogDispatcherWorker")
             startTime = time.perf_counter()
             try:
                 fileBytes = await self.bot.mediaManager.downloadMediaBytes(url)
@@ -245,49 +340,56 @@ class LogDispatcher:
                     self.metricsTracker.recordThroughput(1)
                 return fileBytes
             except aiohttp.ClientResponseError as responseError:
-                if responseError.status in [404, 410]:
-                    logger.info(f"Attachment expired or missing (HTTP {responseError.status}): {url}")
+                if responseError.status in (404, 410):
+                    logger.info(f"Attachment expired or missing (HTTP {responseError.status}): {cleanUrlForLog(url)}")
                 else:
-                    logger.warning(f"HTTP error downloading attachment {url}: {str(responseError)}")
+                    logger.warning(f"HTTP error downloading attachment {cleanUrlForLog(url)}: {responseError.status}")
                 return None
             except Exception as dlEx:
-                logger.debug(f"Non-critical error downloading attachment {url}: {str(dlEx)}")
+                logger.debug(f"Non-critical error downloading attachment {cleanUrlForLog(url)}: {str(dlEx)}")
                 return None
 
-    async def processSingleDeletePipeline(self, channelId, msg, replyCache):
-        if not isinstance(msg, dict):
-            logger.warning("Dropping singleDelete log with non-dict message data")
-            return
-        rawMsgId = msg.get("messageId")
-        if not rawMsgId:
-            logger.warning(f"Dropping singleDelete log with missing messageId: {msg}")
-            return
+    async def resolveLogChannel(self):
+        if self.logChannelId:
+            cached = self.bot.get_channel(self.logChannelId)
+            if cached:
+                return cached
+            try:
+                return await self.bot.fetch_channel(self.logChannelId)
+            except Exception:
+                self.logChannelId = None
+        channel = self.bot.get_channel(config.logChannelId)
+        if channel:
+            self.logChannelId = channel.id
+            return channel
         try:
-            msgId = int(rawMsgId)
-        except (ValueError, TypeError):
-            logger.warning(f"Dropping singleDelete log with invalid messageId: {rawMsgId}")
-            return
+            channel = await self.bot.fetch_channel(config.logChannelId)
+            self.logChannelId = channel.id
+            return channel
+        except Exception as fetchError:
+            logger.error(f"Cannot resolve log channel {config.logChannelId}: {str(fetchError)}")
+            return None
+
+    async def processSingleDeletePipeline(self, channelId, msg, replyCache):
+        if not isinstance(msg, dict) or not msg.get("messageId"):
+            raise ValueError(f"Invalid singleDelete payload: {msg!r}")
+        msgId = int(msg["messageId"])
         createdUtc = discord.utils.snowflake_time(msgId)
         sentTimeStr = createdUtc.astimezone().strftime("%d/%m/%Y %H:%M:%S")
         detectTimeStr = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-        replyRef = msg.get("replyReference")
-        replyId = None
+        replyEntry = msg.get("replyReference") or {}
+        replyId = replyEntry.get("messageId") if isinstance(replyEntry, dict) else None
         replyContent = None
-        if replyRef and isinstance(replyRef, dict) and replyRef.get("messageId"):
-            replyId = replyRef["messageId"]
+        if replyId:
             replyData = replyCache.get(replyId)
-            replyContent = replyData[9] if replyData else getLocaleString("noDbContent")
-            if not replyContent.strip():
-                replyContent = getLocaleString("noTextContent")
+            replyContent = msg.get("replyContent") or (replyData[9] if replyData else None) or getLocaleString("noDbContent")
+            replyContent = replyContent.strip() or getLocaleString("noTextContent")
             if len(replyContent) > 500:
                 replyContent = replyContent[:500] + "..."
         isOffline = msg.get("isOffline", False)
         titleText = getLocaleString("msgDeletedOffline") if isOffline else getLocaleString("msgDeleted")
         colorValue = discord.Color.dark_red() if isOffline else discord.Color.red()
-        
-        layoutView = discord.ui.LayoutView(timeout=None)
-        container = discord.ui.Container(accent_color=colorValue)
-        
+
         authorIdStr = f"<@{msg['authorId']}> - `{msg['authorId']}`" if msg.get("authorId") else getLocaleString("unknown")
         headerText = (
             f"### {titleText}\n"
@@ -298,103 +400,75 @@ class LogDispatcher:
         )
         if replyId and not replyContent:
             headerText += f"\n**{getLocaleString('replyTo')}:** `{replyId}`"
+        headerText = escapeFence(headerText)
 
+        layoutView = discord.ui.LayoutView(timeout=None)
+        container = discord.ui.Container(accent_color=colorValue)
         if msg.get("authorAvatar"):
             container.add_item(discord.ui.Section(discord.ui.TextDisplay(headerText), accessory=discord.ui.Thumbnail(msg["authorAvatar"])))
         else:
             container.add_item(discord.ui.TextDisplay(headerText))
 
-        msgType = determineMessageType(msg.get("content", ""), msg.get("contentTypes"))
-        bodyText = f"**{getLocaleString('msgType')}:** {msgType}"
+        replyBlock = ""
         if replyId and replyContent:
-            bodyText += f"\n\n**{getLocaleString('replyTo')}:** `{replyId}`\n```{replyContent}```"
+            replyBlock = f"\n\n**{getLocaleString('replyTo')}:** `{replyId}`\n```{escapeFence(replyContent)}```"
+        content = msg.get("content", "") or ""
+        footer = f"\n\n-# {getLocaleString('sentTime')}: {detectTimeStr}"
+        msgTypeLabel = determineMessageType(content, msg.get("contentTypes"))
 
-        content = msg.get("content", "")
-        if content:
-            displayContent = content if len(content) <= 3500 else content[:3500] + "..."
-            bodyText += f"\n\n**{getLocaleString('content')}:**\n```{displayContent}```"
-        else:
-            bodyText += f"\n\n**{getLocaleString('content')}:** {getLocaleString('noText')}"
+        def renderDeleteBody(displayValue):
+            rendered = f"**{getLocaleString('msgType')}:** {msgTypeLabel}" + replyBlock
+            if content:
+                rendered += f"\n\n**{getLocaleString('content')}:**\n```{displayValue}```"
+            else:
+                rendered += f"\n\n**{getLocaleString('content')}:** {getLocaleString('noText')}"
+            return rendered + footer
 
-        bodyText += f"\n\n-# {getLocaleString('sentTime')}: {detectTimeStr}"
+        fixedLength = len(headerText) + len(renderDeleteBody(""))
+        contentBudget = max(0, MAX_COMPONENT_TEXT - fixedLength - 8)
+        escapedContent = escapeFence(content)
+        displayContent = escapedContent if len(escapedContent) <= contentBudget else escapedContent[:contentBudget] + "..."
+        bodyText = renderDeleteBody(displayContent)
         container.add_item(discord.ui.TextDisplay(bodyText))
 
-        attachmentsList = msg.get("attachments", [])
-        downloadTasks = [self.downloadAttachmentSafe(url) for url in attachmentsList]
-        downloadedBytesList = await asyncio.gather(*downloadTasks) if downloadTasks else []
-        cTypes = []
+        attachmentsList = msg.get("attachments") or []
+        contentTypes = []
         if msg.get("contentTypes"):
             try:
-                cTypes = json.loads(msg["contentTypes"])
+                parsed = json.loads(msg["contentTypes"])
+                contentTypes = parsed if isinstance(parsed, list) else []
             except Exception:
-                pass
+                contentTypes = []
+        downloaded = await asyncio.gather(*[self.downloadAttachmentSafe(url) for url in attachmentsList]) if attachmentsList else []
+        usedNames = set()
         validFiles = []
-        if len(attachmentsList) == 1 and downloadedBytesList and downloadedBytesList[0]:
-            fBytes = downloadedBytesList[0]
-            origUrl = attachmentsList[0]
-            ext = "png"
-            if cTypes and len(cTypes) == 1 and cTypes[0]:
-                ct = cTypes[0].lower()
-                if "gif" in ct:
-                    ext = "gif"
-                elif "jpeg" in ct or "jpg" in ct:
-                    ext = "jpg"
-                elif "webp" in ct:
-                    ext = "webp"
-                elif "png" in ct:
-                    ext = "png"
-                elif "mp4" in ct:
-                    ext = "mp4"
-                elif "quicktime" in ct or "mov" in ct:
-                    ext = "mov"
-                elif "webm" in ct:
-                    ext = "webm"
-            else:
-                urlPart = origUrl.lower().split("?")[0]
-                for possibleExt in ['.gif', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.mkv']:
-                    if urlPart.endswith(possibleExt):
-                        ext = possibleExt.lstrip('.')
-                        break
-            isImageOrGif = ext in ['gif', 'png', 'jpg', 'jpeg', 'webp']
-            if isImageOrGif:
-                cleanFilename = f"deleted_media.{ext}"
-                container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{cleanFilename}")))
-                validFiles.append((cleanFilename, fBytes))
-            else:
-                origFilename = origUrl.split("/")[-1].split("?")[0] or f"deleted_video.{ext}"
-                validFiles.append((origFilename, fBytes))
-        else:
-            mediaItems = []
-            for index, fBytes in enumerate(downloadedBytesList):
-                if fBytes:
-                    origUrl = attachmentsList[index]
-                    ext = "png"
-                    if cTypes and len(cTypes) > index and cTypes[index]:
-                        ct = cTypes[index].lower()
-                        if "gif" in ct:
-                            ext = "gif"
-                        elif "jpeg" in ct or "jpg" in ct:
-                            ext = "jpg"
-                        elif "webp" in ct:
-                            ext = "webp"
-                        elif "png" in ct:
-                            ext = "png"
-                    else:
-                        urlPart = origUrl.lower().split("?")[0]
-                        for possibleExt in ['.gif', '.png', '.jpg', '.jpeg', '.webp']:
-                            if urlPart.endswith(possibleExt):
-                                ext = possibleExt.lstrip('.')
-                                break
-                    isImageOrGif = ext in ['gif', 'png', 'jpg', 'jpeg', 'webp']
-                    filename = origUrl.split("/")[-1].split("?")[0] or f"file_{index}.{ext}"
-                    validFiles.append((filename, fBytes))
-                    if isImageOrGif and len(mediaItems) < 10:
-                        mediaItems.append(discord.MediaGalleryItem(f"attachment://{filename}"))
-            if mediaItems:
-                container.add_item(discord.ui.MediaGallery(*mediaItems))
+        galleryItems = []
+        for index, fileBytes in enumerate(downloaded):
+            if not fileBytes:
+                continue
+            url = attachmentsList[index]
+            contentType = contentTypes[index] if index < len(contentTypes) else None
+            extension = guessExtension(contentType, url)
+            rawName = cleanUrlForLog(url) or f"file_{index}.{extension}"
+            if "." not in rawName:
+                rawName = f"{rawName}.{extension}"
+            filename = uniqueFilename(rawName, usedNames)
+            validFiles.append(buildFilePayload(filename, fileBytes))
+            if isRenderableImage(contentType, extension) and len(galleryItems) < MAX_FILES_PER_MESSAGE:
+                galleryItems.append(filename)
+        chunks = self.splitFileChunks(validFiles)
+        firstChunkNames = {name for name, _ in chunks[0]} if chunks else set()
+        visibleGallery = [name for name in galleryItems if name in firstChunkNames]
+        if visibleGallery:
+            container.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(f"attachment://{name}") for name in visibleGallery]))
+        for filename in firstChunkNames:
+            if filename not in visibleGallery:
+                container.add_item(discord.ui.File(f"attachment://{filename}"))
         layoutView.add_item(container)
-        await self.dispatchPayloadChunked(layoutView, validFiles)
-
+        if not chunks:
+            await self.sendChunk(layoutView, [])
+        for index, chunk in enumerate(chunks):
+            await self.sendChunk(layoutView if index == 0 else None, chunk)
 
     async def processBulkDeletePipeline(self, channelId, messagesList, reason):
         logReport = [
@@ -403,62 +477,41 @@ class LogDispatcher:
             getLocaleString("bulkDetectTime", time=datetime.now().strftime('%d/%m/%Y %H:%M:%S')) + "\n"
         ]
         for msg in messagesList:
-            rawMsgId = msg.get("messageId") if isinstance(msg, dict) else None
-            msgId = 0
-            if rawMsgId:
-                try:
-                    msgId = int(rawMsgId)
-                except (ValueError, TypeError):
-                    msgId = 0
-            if msgId:
-                createdUtc = discord.utils.snowflake_time(msgId)
-                sentTimeStr = createdUtc.astimezone().strftime("%d/%m/%Y %H:%M:%S")
-            else:
-                sentTimeStr = getLocaleString("unknown")
-            authorIdVal = msg.get('authorId') if isinstance(msg, dict) else 0
-            authorNameVal = msg.get('authorName', '') if isinstance(msg, dict) else ''
-            contentVal = msg.get('content') if isinstance(msg, dict) else ''
-            logReport.append(getLocaleString("bulkMsgAuthor", time=sentTimeStr, authorId=authorIdVal, name=authorNameVal))
+            try:
+                msgId = int(msg.get("messageId") or 0)
+            except (TypeError, ValueError):
+                msgId = 0
+            sentTimeStr = discord.utils.snowflake_time(msgId).astimezone().strftime("%d/%m/%Y %H:%M:%S") if msgId else getLocaleString("unknown")
+            logReport.append(getLocaleString("bulkMsgAuthor", time=sentTimeStr, authorId=msg.get('authorId') or getLocaleString("unknown"), name=msg.get('authorName', '')))
             logReport.append(getLocaleString("bulkMsgId", id=msgId if msgId else getLocaleString("unknown")))
-            logReport.append(getLocaleString("bulkMsgContent", content=contentVal or getLocaleString("empty")))
+            logReport.append(getLocaleString("bulkMsgContent", content=msg.get('content') or getLocaleString("empty")))
             logReport.append("-" * 40)
         reportBytes = "\n".join(logReport).encode("utf-8")
-        
+
         layoutView = discord.ui.LayoutView(timeout=None)
         container = discord.ui.Container(accent_color=discord.Color.dark_magenta())
         currentTimeStr = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         descText = getLocaleString("bulkDesc", count=len(messagesList), channelId=channelId, reason=reason)
-        bulkContent = f"### {getLocaleString('bulkTitle')}\n\n{descText}\n\n-# {getLocaleString('sentTime')}: {currentTimeStr}"
-        container.add_item(discord.ui.TextDisplay(bulkContent))
+        container.add_item(discord.ui.TextDisplay(f"### {getLocaleString('bulkTitle')}\n\n{descText}\n\n-# {getLocaleString('sentTime')}: {currentTimeStr}"))
+        reportName = f"bulk_delete_{channelId}.txt"
+        container.add_item(discord.ui.File(f"attachment://{reportName}"))
         layoutView.add_item(container)
-        
-        sent = await self.sendLogWithRetry(view=layoutView, filePayloads=[(f"bulk_delete_{channelId}.txt", reportBytes)])
+        sent = await self.sendLogWithRetry(view=layoutView, filePayloads=[buildFilePayload(reportName, reportBytes)])
         if not sent:
             raise RuntimeError(f"Failed to deliver bulk delete log for channel {channelId}")
 
     async def processSingleEditPipeline(self, payload):
-        if not isinstance(payload, dict):
-            logger.warning("Dropping edit log with non-dict payload")
-            return
-        rawMsgId = payload.get("messageId")
-        if not rawMsgId:
-            logger.warning(f"Dropping edit log with missing messageId: {payload}")
-            return
-        try:
-            msgId = int(rawMsgId)
-        except (ValueError, TypeError):
-            logger.warning(f"Dropping edit log with invalid messageId: {rawMsgId}")
-            return
-        createdUtc = discord.utils.snowflake_time(msgId)
-        sentTimeStr = createdUtc.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+        if not isinstance(payload, dict) or not payload.get("messageId"):
+            raise ValueError(f"Invalid edit payload: {payload!r}")
+        msgId = int(payload["messageId"])
+        sentTimeStr = discord.utils.snowflake_time(msgId).astimezone().strftime("%d/%m/%Y %H:%M:%S")
         currentTimeStr = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         isOffline = payload.get("logType") == "offlineEdit"
-        titleText = f"{getLocaleString('msgEdited')} (Offline)" if isOffline else getLocaleString("msgEdited")
+        titleText = getLocaleString("msgEdited")
+        if isOffline:
+            titleText = f"{titleText} (Offline)"
         colorValue = discord.Color.dark_orange() if isOffline else discord.Color.orange()
-        
-        layoutView = discord.ui.LayoutView(timeout=None)
-        container = discord.ui.Container(accent_color=colorValue)
-        
+
         authorIdStr = f"<@{payload['authorId']}> - `{payload['authorId']}`" if payload.get("authorId") else getLocaleString("unknown")
         headerText = (
             f"### {titleText}\n"
@@ -467,120 +520,121 @@ class LogDispatcher:
             f"**{getLocaleString('sentTime')}:** {sentTimeStr}\n"
             f"**ID:** `{msgId}`"
         )
-
+        layoutView = discord.ui.LayoutView(timeout=None)
+        container = discord.ui.Container(accent_color=colorValue)
         if payload.get("authorAvatar"):
-            container.add_item(discord.ui.Section(discord.ui.TextDisplay(headerText), accessory=discord.ui.Thumbnail(payload["authorAvatar"])))
+            container.add_item(discord.ui.Section(discord.ui.TextDisplay(escapeFence(headerText)), accessory=discord.ui.Thumbnail(payload["authorAvatar"])))
         else:
-            container.add_item(discord.ui.TextDisplay(headerText))
+            container.add_item(discord.ui.TextDisplay(escapeFence(headerText)))
 
-        msgType = determineMessageType(payload.get("newContent", ""), payload.get("contentTypes"))
-        bodyText = f"**{getLocaleString('msgType')}:** {msgType}"
-        oldContentText = payload.get("oldContent", "")
-        newContentText = payload.get("newContent", "")
-        displayOld = oldContentText if len(oldContentText) <= 1700 else oldContentText[:1700] + "..."
-        displayNew = newContentText if len(newContentText) <= 1700 else newContentText[:1700] + "..."
-        bodyText += f"\n\n**{getLocaleString('beforeEdit')}:**\n```{displayOld or getLocaleString('empty')}```"
-        bodyText += f"\n\n**{getLocaleString('afterEdit')}:**\n```{displayNew or getLocaleString('empty')}```"
-        bodyText += f"\n\n-# {getLocaleString('sentTime')}: {currentTimeStr}"
+        oldText = escapeFence(payload.get("oldContent") or "")
+        newText = escapeFence(payload.get("newContent") or "")
+        changedNote = describeChangedFields(payload.get("changedFields"))
+        footer = f"\n\n-# {getLocaleString('sentTime')}: {currentTimeStr}"
+
+        def renderEditBody(oldValue, newValue):
+            rendered = f"**{getLocaleString('msgType')}:** {determineMessageType(payload.get('newContent') or '', payload.get('contentTypes'))}"
+            rendered += f"\n\n**{getLocaleString('beforeEdit')}:**\n```{oldValue or getLocaleString('empty')}```"
+            rendered += f"\n\n**{getLocaleString('afterEdit')}:**\n```{newValue or getLocaleString('empty')}```"
+            if changedNote:
+                rendered += f"\n\n{changedNote}"
+            return rendered + footer
+
+        fixedLength = len(renderEditBody("", "")) + len(headerText)
+        perFieldBudget = max(0, (MAX_COMPONENT_TEXT - fixedLength - 8) // 2)
+        displayOld = oldText if len(oldText) <= perFieldBudget else oldText[:perFieldBudget] + "..."
+        displayNew = newText if len(newText) <= perFieldBudget else newText[:perFieldBudget] + "..."
+        bodyText = renderEditBody(displayOld, displayNew)
         container.add_item(discord.ui.TextDisplay(bodyText))
         layoutView.add_item(container)
-        
         sent = await self.sendLogWithRetry(view=layoutView)
         if not sent:
-            raise RuntimeError(f"Failed to deliver edit log for message {payload.get('messageId')}")
+            raise RuntimeError(f"Failed to deliver edit log for message {msgId}")
 
-    async def dispatchPayloadChunked(self, view, validFiles):
-        if not validFiles:
-            sent = await self.sendLogWithRetry(view=view)
-            if not sent:
-                raise RuntimeError("Failed to deliver log view")
-            return
+    def splitFileChunks(self, validFiles):
+        chunks = []
         currentChunk = []
-        currentChunkSize = 0
-        maxFilesPerMsg = 10
-        maxBytesPerMsg = config.maxPayloadBytesLimit
-        isFirstMessage = True
-        for filename, fBytes in validFiles:
-            fSize = len(fBytes)
-            if fSize > maxBytesPerMsg:
-                continue
-            if len(currentChunk) >= maxFilesPerMsg or (currentChunkSize + fSize) > maxBytesPerMsg:
-                await self.sendChunk(view if isFirstMessage else None, currentChunk)
-                isFirstMessage = False
+        currentSize = 0
+        for filename, buffer in validFiles:
+            size = len(buffer.getbuffer())
+            if currentChunk and (len(currentChunk) >= MAX_FILES_PER_MESSAGE or (currentSize + size) > config.maxPayloadBytesLimit):
+                chunks.append(currentChunk)
                 currentChunk = []
-                currentChunkSize = 0
-            currentChunk.append((filename, fBytes))
-            currentChunkSize += fSize
+                currentSize = 0
+            currentChunk.append((filename, buffer))
+            currentSize += size
         if currentChunk:
-            await self.sendChunk(view if isFirstMessage else None, currentChunk)
-        elif isFirstMessage and view:
-            await self.sendChunk(view, [])
+            chunks.append(currentChunk)
+        return chunks
 
     async def sendChunk(self, view, filePayloads):
-        sent = await self.sendLogWithRetry(view=view, filePayloads=filePayloads)
-        if not sent:
+        if not await self.sendLogWithRetry(view=view, filePayloads=filePayloads):
             raise RuntimeError("Failed to deliver log chunk")
 
     async def sendLogWithRetry(self, view=None, filePayloads=None):
-        logChannel = self.bot.get_channel(config.logChannelId)
+        logChannel = await self.resolveLogChannel()
         if not logChannel:
             return False
-        maxRetries = 3
         allowedMentions = discord.AllowedMentions.none()
-        for attempt in range(maxRetries):
+        for attempt in range(3):
+            if getattr(self.bot, "watchdog", None):
+                self.bot.watchdog.feedHeartbeat("LogDispatcherWorker")
             try:
-                files = None
-                if filePayloads:
-                    files = [discord.File(io.BytesIO(b), filename=n) for n, b in filePayloads]
-                if files and view:
-                    await asyncio.wait_for(logChannel.send(view=view, files=files, allowed_mentions=allowedMentions, silent=True), timeout=15)
-                elif files:
-                    await asyncio.wait_for(logChannel.send(files=files, allowed_mentions=allowedMentions, silent=True), timeout=15)
-                elif view:
-                    await asyncio.wait_for(logChannel.send(view=view, allowed_mentions=allowedMentions, silent=True), timeout=15)
+                files = [discord.File(io.BytesIO(payload.getvalue()), filename=name) for name, payload in filePayloads] if filePayloads else None
+                sendKwargs = {"allowed_mentions": allowedMentions, "silent": True}
+                if files:
+                    sendKwargs["files"] = files
+                if view:
+                    sendKwargs["view"] = view
+                sendStart = time.perf_counter()
+                await asyncio.wait_for(logChannel.send(**sendKwargs), timeout=15)
+                if self.metricsTracker:
+                    self.metricsTracker.recordSendLatency(time.perf_counter() - sendStart)
                 return True
             except discord.Forbidden:
-                logger.error("Permanent Error: Missing Permissions / Forbidden to send log messages.")
+                logger.error("Permanent error: missing permissions to send log messages")
                 return False
             except discord.NotFound:
-                logger.error("Permanent Error: Log channel not found.")
+                logger.error("Permanent error: log channel not found")
+                self.logChannelId = None
                 return False
             except discord.HTTPException as httpEx:
-                if httpEx.status in [400, 401, 403, 404]:
-                    logger.error(f"Permanent HTTP Error {httpEx.status}; aborting retry loop.")
+                if httpEx.status in (400, 401, 403, 404):
+                    logger.error(f"Permanent HTTP error {httpEx.status}; aborting retry loop")
                     return False
                 if self.metricsTracker:
                     self.metricsTracker.incrementRetry()
-                sleepTime = httpEx.retry_after if (httpEx.status == 429 and hasattr(httpEx, "retry_after")) else (1.5 ** attempt)
-                await asyncio.sleep(sleepTime)
+                await asyncio.sleep(1.5 ** attempt)
             except (asyncio.TimeoutError, aiohttp.ClientError) as transientError:
                 if self.metricsTracker:
                     self.metricsTracker.incrementRetry()
-                logger.warning(f"Transient network exception encountered ({str(transientError)}); retrying in worker ({attempt + 1}/{maxRetries}).")
+                logger.warning(f"Transient network exception ({str(transientError)}); retrying ({attempt + 1}/3)")
                 await asyncio.sleep(1.5 ** attempt)
             except Exception as ex:
                 if self.metricsTracker:
                     self.metricsTracker.incrementRetry()
-                logger.warning(f"Unexpected transmission exception ({str(ex)}); retrying in worker ({attempt + 1}/{maxRetries}).")
+                logger.warning(f"Unexpected transmission exception ({str(ex)}); retrying ({attempt + 1}/3)")
                 await asyncio.sleep(1.5 ** attempt)
         return False
 
     async def flushAndClose(self):
-        logger.info("Joining log queue...")
+        logger.info("Joining log queue")
         try:
             await asyncio.wait_for(self.logQueue.join(), timeout=30.0)
         except asyncio.TimeoutError:
             logger.warning(f"Log queue drain timed out; {self.logQueue.qsize()} items unprocessed")
         for task in self.workerTasks:
+            if task.done():
+                continue
             task.cancel()
             try:
                 await task
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
-        if self.replayTask:
+        if self.replayTask and not self.replayTask.done():
             self.replayTask.cancel()
             try:
                 await self.replayTask
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
-        logger.info("Log dispatcher workers stopped cleanly.")
+        logger.info("Log dispatcher workers stopped cleanly")

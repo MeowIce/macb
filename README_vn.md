@@ -19,12 +19,12 @@ Languages: `[Tiếng Việt]` | [[English]](https://github.com/MeowIce/macb/blob
 * **Kiến trúc SQLite WAL tối ưu** - Tách biệt hoàn toàn kết nối đọc và ghi chuyên biệt kết hợp chế độ WAL, giúp xử lý các tác vụ cơ sở dữ liệu đồng thời với độ trễ cực thấp.
 * **Quét khởi động theo phân đoạn (Delta Scan)** - MACB chỉ quét những kênh văn bản có phát sinh thay đổi kể từ lần tắt bot trước đó, giúp rút ngắn tối đa thời gian khởi động trên các máy chủ quy mô lớn.
 * **Ghi cơ sở dữ liệu theo lô (Batching)** - Gom cụm và ghi dữ liệu hàng loạt nhằm giảm thiểu số lần đọc hoặc ghi đĩa (I/O Disk), tối đa hóa thông lượng hệ thống.
-* **Siêu tiết kiệm bộ nhớ** - Duy trì mức chiếm dụng RAM dưới **80 MB** ngay cả sau khi nạp chỉ mục cho hàng chục nghìn tin nhắn.
+* **Tiết kiệm bộ nhớ** - Cache SQLite và bộ đệm quét đều có giới hạn; mức dùng thực tế phụ thuộc số kênh quét song song và kích thước tệp đính kèm (`MAX_PARALLEL_SCANS`, `MAX_PAYLOAD_BYTES_LIMIT`).
 * **Chuyên dụng cho các cộng đồng lớn** - Được tinh chỉnh để vận hành trên các server Discord có mật độ tương tác cao với mức tiêu hao tài nguyên CPU, RAM và DB ở ngưỡng tối thiểu.
 
 ### Quản trị & Độ tin cậy hệ thống
 * **Slash Command** - Hiển thị thời gian chạy thực tế (uptime), thống kê DB, tổng số tin nhắn lưu trữ, mức RAM thực tế, thời gian quét và thông tin server.
-* **Gộp log khi khởi động** - Gom hàng nghìn sự kiện sửa hoặc xóa ngoại tuyến vào các tệp báo cáo lô nhỏ gọn. Cơ chế này giảm lượng request REST API gửi tới Discord hơn **95%**, loại bỏ hoàn toàn rủi ro dính giới hạn Rate Limit (HTTP 429).
+* **Log khởi động có kiểm soát** - Sự kiện sửa và xóa ngoại tuyến được phát theo thứ tự, tôn trọng hàng đợi và tự chuyển sang Dead Letter Queue khi Discord giới hạn tốc độ (lưu tối đa 30 ngày hoặc 5 lần gửi lại).
 * **Báo cáo hoạt động định kỳ** - Tự động tổng hợp và gửi báo cáo kiểm soát hàng giờ hoặc hàng ngày về kênh log được chỉ định.
 * **Hỗ trợ đa ngôn ngữ** - Chuyển đổi linh hoạt giữa tiếng Anh (`en`) và tiếng Việt (`vi`) qua một tùy chọn cấu hình duy nhất.
 * **Giám sát sức khỏe tự động (Watchdog)** - Liên tục kiểm tra trạng thái của các tác vụ nền, tự động khôi phục các worker bị treo hoặc đơ luồng nhằm đảm bảo hệ thống vận hành ổn định 24/7.
@@ -78,7 +78,7 @@ MACB chỉ cần ~3 giây để chuẩn bị cơ sở dữ liệu và hoàn tấ
 
 ### 1. Tải mã nguồn về máy (Clone)
 ```bash
-git clone [https://github.com/MeowIce/macb.git](https://github.com/MeowIce/macb.git)
+git clone https://github.com/MeowIce/macb.git
 cd macb
 
 ```

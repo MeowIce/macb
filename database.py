@@ -8,6 +8,12 @@ import config
 
 logger = logging.getLogger("MacbLogger")
 
+DEAD_LETTER_MAX_ATTEMPTS = 3
+DB_SPOOL_PATH = os.path.join(config.baseDir, "db_dead_letters_spool.jsonl")
+BATCH_SIZE = 100
+BATCH_PROGRESS_INTERVAL = 20
+
+
 class DatabaseManager:
     def __init__(self, bot, metricsTracker=None):
         self.bot = bot
@@ -21,6 +27,11 @@ class DatabaseManager:
         self.isReady = False
         self.isBatchActive = False
         self.lastBatchProgressAt = 0.0
+        self.lastStamp = 0.0
+
+    def nextStamp(self):
+        self.lastStamp = max(time.time(), self.lastStamp + 0.000001)
+        return self.lastStamp
 
     def getReadConnection(self):
         conn = sqlite3.connect(config.dbPath, check_same_thread=False)
@@ -29,12 +40,15 @@ class DatabaseManager:
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
+    def getSharedReadCursor(self):
+        return self.sharedReadConn.cursor()
+
     def _isConnectionHealthy(self, conn):
         if not conn:
             return False
         try:
-            conn.execute("SELECT 1")
-            return True
+            row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            return bool(row) and row[0] == "ok"
         except Exception:
             return False
 
@@ -53,7 +67,7 @@ class DatabaseManager:
                 self.writeConn.execute("PRAGMA mmap_size=268435456;")
                 self.writeConn.execute("PRAGMA cache_size=-64000;")
                 self.writeConn.execute("PRAGMA temp_store=MEMORY;")
-            
+
             if not self._isConnectionHealthy(self.sharedReadConn):
                 if self.sharedReadConn:
                     try:
@@ -65,9 +79,9 @@ class DatabaseManager:
                 self.sharedReadConn.execute("PRAGMA busy_timeout=5000;")
                 self.sharedReadConn.execute("PRAGMA synchronous=NORMAL;")
                 self.sharedReadConn.execute("PRAGMA mmap_size=268435456;")
-                self.sharedReadConn.execute("PRAGMA cache_size=-64000;")
+                self.sharedReadConn.execute("PRAGMA cache_size=-16000;")
                 self.sharedReadConn.execute("PRAGMA temp_store=MEMORY;")
-            
+
             cursor = self.writeConn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS cachedMessages (
@@ -120,11 +134,16 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE logDeadLetters ADD COLUMN claimedAt REAL DEFAULT 0.0")
             except sqlite3.OperationalError:
                 pass
-            cursor.execute("SELECT messageId, updatedAt FROM cachedMessages LIMIT 1")
-            cursor.execute("INSERT INTO dbDeadLetters (actionType, actionData, attempts, lastError, createdAt) VALUES ('__health_check__', '{}', 0, '', ?)", (time.time(),))
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS channelScanState (
+                    channelId INTEGER PRIMARY KEY,
+                    lastFullSweepAt REAL DEFAULT 0.0
+                )
+            """)
             self.writeConn.commit()
-            cursor.execute("DELETE FROM dbDeadLetters WHERE actionType = '__health_check__'")
-            self.writeConn.commit()
+            row = cursor.execute("SELECT MAX(updatedAt) FROM cachedMessages").fetchone()
+            if row and row[0]:
+                self.lastStamp = max(self.lastStamp, float(row[0]))
             cursor.close()
             self.isReady = True
             return True
@@ -133,9 +152,22 @@ class DatabaseManager:
             self.isReady = False
             return False
 
+    async def initDatabaseLocked(self):
+        async with self.writeLock:
+            return await asyncio.to_thread(self.initDatabase)
+
     def startWorker(self, loop):
         if self.isReady and (self.workerTask is None or self.workerTask.done()):
             self.workerTask = loop.create_task(self.dbWorker())
+            self.workerTask.add_done_callback(self._onWorkerDone)
+            loop.create_task(self.replayDbDeadLetters())
+
+    def _onWorkerDone(self, task):
+        if task.cancelled():
+            return
+        ex = task.exception()
+        if ex:
+            logger.error(f"Database worker stopped with error: {str(ex)}", exc_info=ex)
 
     async def enqueueAction(self, actionType, actionData):
         if not self.isReady:
@@ -147,26 +179,32 @@ class DatabaseManager:
                 self.metricsTracker.updateDbQueue(self.dbQueue.qsize())
             return True
         except asyncio.TimeoutError:
-            logger.error(f"DB queue full; dropping action {actionType}")
+            logger.error(f"DB queue full; persisting action {actionType} to dead letter")
             if self.metricsTracker:
                 self.metricsTracker.incrementQueueDropped()
+            await self._persistDeadLetter(actionType, actionData, 0, "db queue full timeout")
             return False
         except Exception as ex:
             logger.error(f"Error enqueuing database action: {str(ex)}")
             return False
 
+    def _writeSpoolEntry(self, spoolEntry):
+        with open(DB_SPOOL_PATH, "a", encoding="utf-8") as spoolFile:
+            spoolFile.write(json.dumps(spoolEntry, ensure_ascii=False) + "\n")
+
     async def _persistDeadLetter(self, actionType, actionData, attempts, errorMsg):
         persisted = False
         try:
-            if self.writeConn:
-                cursor = self.writeConn.cursor()
+            if self.writeConn and self.isReady:
                 dataStr = json.dumps(actionData) if not isinstance(actionData, str) else actionData
-                cursor.execute(
-                    "INSERT INTO dbDeadLetters (actionType, actionData, attempts, lastError, createdAt) VALUES (?, ?, ?, ?, ?)",
-                    (actionType, dataStr, attempts, str(errorMsg), time.time())
-                )
-                self.writeConn.commit()
-                cursor.close()
+                async with self.writeLock:
+                    cursor = self.writeConn.cursor()
+                    cursor.execute(
+                        "INSERT INTO dbDeadLetters (actionType, actionData, attempts, lastError, createdAt) VALUES (?, ?, ?, ?, ?)",
+                        (actionType, dataStr, attempts, str(errorMsg), time.time())
+                    )
+                    self.writeConn.commit()
+                    cursor.close()
                 persisted = True
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLettered()
@@ -183,19 +221,149 @@ class DatabaseManager:
                     "lastError": str(errorMsg),
                     "createdAt": time.time()
                 }
-                with open("db_dead_letters_spool.jsonl", "a", encoding="utf-8") as f:
-                    f.write(json.dumps(spoolEntry, ensure_ascii=False) + "\n")
+                await asyncio.to_thread(self._writeSpoolEntry, spoolEntry)
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLettered()
-                logger.critical(f"Spolled dead-letter DB action to disk: {actionType}")
+                logger.critical(f"Spooled dead-letter DB action to disk: {actionType}")
             except Exception as spoolEx:
                 if self.metricsTracker:
                     self.metricsTracker.incrementDeadLetterPersistFailed()
                 logger.critical(f"Disk spool fallback failed: {str(spoolEx)}")
 
+    def _loadDbDeadLetterRows(self):
+        cursor = self.writeConn.cursor()
+        cursor.execute("SELECT id, actionType, actionData, attempts FROM dbDeadLetters ORDER BY id ASC")
+        rows = cursor.fetchall()
+        cursor.close()
+        return rows
+
+    def _deleteDbDeadLetterRows(self, rowIds):
+        if not rowIds:
+            return
+        cursor = self.writeConn.cursor()
+        cursor.executemany("DELETE FROM dbDeadLetters WHERE id = ?", [(rowId,) for rowId in rowIds])
+        self.writeConn.commit()
+        cursor.close()
+
+    async def replayDbDeadLetters(self):
+        if not self.isReady or not self.writeConn:
+            return 0
+        try:
+            async with self.writeLock:
+                rows = await asyncio.to_thread(self._loadDbDeadLetterRows)
+        except Exception as ex:
+            logger.error(f"Failed to load DB dead letters for replay: {str(ex)}")
+            return 0
+        replayed = 0
+        replayedIds = []
+        for rowId, actionType, actionData, attempts in rows:
+            try:
+                payload = json.loads(actionData) if isinstance(actionData, str) else actionData
+            except Exception:
+                logger.error(f"Dropping unreadable DB dead letter {rowId} of type {actionType}")
+                replayedIds.append(rowId)
+                continue
+            try:
+                self.dbQueue.put_nowait((actionType, payload))
+            except asyncio.QueueFull:
+                logger.warning(f"DB queue full during dead-letter replay; {len(rows) - replayed} actions stay in the table")
+                break
+            replayedIds.append(rowId)
+            replayed += 1
+        try:
+            async with self.writeLock:
+                await asyncio.to_thread(self._deleteDbDeadLetterRows, replayedIds)
+        except Exception as delEx:
+            logger.error(f"Failed to clear replayed DB dead letters (will replay again): {str(delEx)}")
+        if replayed:
+            logger.info(f"Replayed {replayed} dead-letter DB actions into the write queue")
+        return replayed
+
+    def _runBatch(self, normalizedActions):
+        cursor = self.writeConn.cursor()
+        try:
+            for index, (qName, actType, actData, attempts) in enumerate(normalizedActions, start=1):
+                if actType == "save":
+                    cursor.execute("""
+                        INSERT INTO cachedMessages (
+                            messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar,
+                            channelId, channelName, parentChannelName, content, attachments, stickers, embeds,
+                            replyReference, messageType, contentTypes, updatedAt
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(messageId) DO UPDATE SET
+                            authorName=excluded.authorName,
+                            authorDisplayName=excluded.authorDisplayName,
+                            authorGlobalName=excluded.authorGlobalName,
+                            authorAvatar=excluded.authorAvatar,
+                            content=excluded.content,
+                            attachments=excluded.attachments,
+                            stickers=excluded.stickers,
+                            embeds=excluded.embeds,
+                            replyReference=excluded.replyReference,
+                            contentTypes=excluded.contentTypes,
+                            updatedAt=excluded.updatedAt
+                        WHERE excluded.updatedAt >= cachedMessages.updatedAt
+                    """, actData)
+                elif actType == "bulkSave":
+                    cursor.executemany("""
+                        INSERT INTO cachedMessages (
+                            messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar,
+                            channelId, channelName, parentChannelName, content, attachments, stickers, embeds,
+                            replyReference, messageType, contentTypes, updatedAt
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(messageId) DO UPDATE SET
+                            authorName=excluded.authorName,
+                            authorDisplayName=excluded.authorDisplayName,
+                            authorGlobalName=excluded.authorGlobalName,
+                            authorAvatar=excluded.authorAvatar,
+                            content=excluded.content,
+                            attachments=excluded.attachments,
+                            stickers=excluded.stickers,
+                            embeds=excluded.embeds,
+                            replyReference=excluded.replyReference,
+                            contentTypes=excluded.contentTypes,
+                            updatedAt=excluded.updatedAt
+                        WHERE excluded.updatedAt >= cachedMessages.updatedAt
+                    """, actData)
+                elif actType == "bulkUpdateOffline":
+                    cursor.executemany(
+                        "UPDATE cachedMessages SET content=?, attachments=?, contentTypes=?, replyReference=?, updatedAt=? WHERE messageId=? AND updatedAt <= ?",
+                        actData
+                    )
+                elif actType == "bulkDelete":
+                    cursor.executemany("DELETE FROM cachedMessages WHERE messageId = ?", [(mId,) for mId in actData])
+                elif actType == "delete":
+                    cursor.execute("DELETE FROM cachedMessages WHERE messageId = ?", (actData,))
+                elif actType == "updateFields":
+                    mId, fields = actData
+                    setClauses = ", ".join([f"{k} = ?" for k in fields.keys()])
+                    values = list(fields.values()) + [mId]
+                    if "updatedAt" in fields:
+                        values.append(fields["updatedAt"])
+                        cursor.execute(f"UPDATE cachedMessages SET {setClauses} WHERE messageId = ? AND updatedAt <= ?", values)
+                    else:
+                        cursor.execute(f"UPDATE cachedMessages SET {setClauses} WHERE messageId = ?", values)
+                if index % BATCH_PROGRESS_INTERVAL == 0:
+                    self.lastBatchProgressAt = time.perf_counter()
+                    if getattr(self.bot, "watchdog", None):
+                        self.bot.watchdog.feedHeartbeat("DatabaseWorker")
+            self.writeConn.commit()
+        except BaseException:
+            try:
+                self.writeConn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
     async def dbWorker(self):
         while True:
             trackedItems = []
+            normalizedActions = []
             try:
                 try:
                     actionItem = self.retryQueue.get_nowait()
@@ -209,7 +377,7 @@ class DatabaseManager:
                             self.bot.watchdog.feedHeartbeat("DatabaseWorker")
                         continue
 
-                while len(trackedItems) < 100:
+                while len(trackedItems) < BATCH_SIZE:
                     try:
                         trackedItems.append(("retry", self.retryQueue.get_nowait()))
                     except asyncio.QueueEmpty:
@@ -218,120 +386,68 @@ class DatabaseManager:
                         except asyncio.QueueEmpty:
                             break
 
-                normalizedActions = []
                 for qName, item in trackedItems:
-                    if len(item) == 3:
-                        normalizedActions.append((qName, item[0], item[1], item[2]))
+                    nextAttempts = item[2] if qName == "retry" and len(item) == 3 else 0
+                    if qName == "retry":
+                        normalizedActions.append((qName, item[0], item[1], nextAttempts))
                     else:
                         normalizedActions.append((qName, item[0], item[1], 0))
 
                 self.isBatchActive = True
                 self.lastBatchProgressAt = time.perf_counter()
-                cursor = None
+                batchStart = time.perf_counter()
+                failedError = None
                 async with self.writeLock:
+                    if not self.writeConn:
+                        raise RuntimeError("write connection unavailable")
+                    batchThread = asyncio.ensure_future(asyncio.to_thread(self._runBatch, normalizedActions))
                     try:
-                        cursor = self.writeConn.cursor()
-                        for index, (qName, actType, actData, attempts) in enumerate(normalizedActions, start=1):
-                            if actType == "save":
-                                cursor.execute("""
-                                    INSERT INTO cachedMessages (
-                                        messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar,
-                                        channelId, channelName, parentChannelName, content, attachments, stickers, embeds,
-                                        replyReference, messageType, contentTypes, updatedAt
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(messageId) DO UPDATE SET
-                                        authorName=excluded.authorName,
-                                        authorDisplayName=excluded.authorDisplayName,
-                                        authorGlobalName=excluded.authorGlobalName,
-                                        authorAvatar=excluded.authorAvatar,
-                                        content=excluded.content,
-                                        attachments=excluded.attachments,
-                                        contentTypes=excluded.contentTypes,
-                                        updatedAt=excluded.updatedAt
-                                    WHERE excluded.updatedAt >= cachedMessages.updatedAt
-                                """, actData)
-                            elif actType == "bulkSave":
-                                cursor.executemany("""
-                                    INSERT INTO cachedMessages (
-                                        messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar,
-                                        channelId, channelName, parentChannelName, content, attachments, stickers, embeds,
-                                        replyReference, messageType, contentTypes, updatedAt
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(messageId) DO UPDATE SET
-                                        authorName=excluded.authorName,
-                                        authorDisplayName=excluded.authorDisplayName,
-                                        authorGlobalName=excluded.authorGlobalName,
-                                        authorAvatar=excluded.authorAvatar,
-                                        content=excluded.content,
-                                        attachments=excluded.attachments,
-                                        contentTypes=excluded.contentTypes,
-                                        updatedAt=excluded.updatedAt
-                                    WHERE excluded.updatedAt >= cachedMessages.updatedAt
-                                """, actData)
-                            elif actType == "bulkUpdateOffline":
-                                cursor.executemany("UPDATE cachedMessages SET content=?, attachments=?, contentTypes=?, updatedAt=? WHERE messageId=? AND updatedAt <= ?", actData)
-                            elif actType == "bulkDelete":
-                                cursor.executemany("DELETE FROM cachedMessages WHERE messageId = ?", [(mId,) for mId in actData])
-                            elif actType == "delete":
-                                cursor.execute("DELETE FROM cachedMessages WHERE messageId = ?", (actData,))
-                            elif actType == "updateFields":
-                                mId, fields = actData
-                                setClauses = ", ".join([f"{k} = ?" for k in fields.keys()])
-                                values = list(fields.values()) + [mId]
-                                if "updatedAt" in fields:
-                                    values.append(fields["updatedAt"])
-                                    cursor.execute(f"UPDATE cachedMessages SET {setClauses} WHERE messageId = ? AND updatedAt <= ?", values)
-                                else:
-                                    cursor.execute(f"UPDATE cachedMessages SET {setClauses} WHERE messageId = ?", values)
-                            if index % 20 == 0:
-                                self.lastBatchProgressAt = time.perf_counter()
-                                if getattr(self.bot, "watchdog", None):
-                                    self.bot.watchdog.feedHeartbeat("DatabaseWorker")
-                        self.writeConn.commit()
-                        self.lastBatchProgressAt = time.perf_counter()
-                        if getattr(self.bot, "watchdog", None):
-                            self.bot.watchdog.feedHeartbeat("DatabaseWorker")
+                        await asyncio.shield(batchThread)
+                    except asyncio.CancelledError:
+                        try:
+                            await batchThread
+                        except Exception:
+                            pass
+                        raise
                     except Exception as batchError:
+                        failedError = batchError
                         logger.error(f"Error processing database batch: {str(batchError)}")
-                        try:
-                            self.writeConn.rollback()
-                        except Exception:
-                            pass
-                        try:
-                            if not self._isConnectionHealthy(self.writeConn):
-                                self.writeConn.close()
-                                self.writeConn = None
-                                self.initDatabase()
-                        except Exception:
-                            pass
-                        for qName, actType, actData, attempts in normalizedActions:
-                            nextAttempts = attempts + 1
-                            if nextAttempts <= 3:
-                                try:
-                                    await asyncio.wait_for(self.retryQueue.put((actType, actData, nextAttempts)), timeout=2.0)
-                                    if self.metricsTracker:
-                                        self.metricsTracker.incrementRetryEnqueued()
-                                except Exception:
-                                    await self._persistDeadLetter(actType, actData, nextAttempts, batchError)
-                            else:
-                                await self._persistDeadLetter(actType, actData, nextAttempts, batchError)
-                    finally:
-                        self.isBatchActive = False
-                        if cursor:
+                        if not self._isConnectionHealthy(self.writeConn):
                             try:
-                                cursor.close()
+                                self.writeConn.close()
                             except Exception:
                                 pass
-                        for qName, _ in trackedItems:
-                            if qName == "retry":
-                                self.retryQueue.task_done()
-                            else:
-                                self.dbQueue.task_done()
+                            self.writeConn = None
+                if self.metricsTracker and failedError is None:
+                    self.metricsTracker.recordDbLatency(time.perf_counter() - batchStart)
+
+                if failedError is not None:
+                    for qName, actType, actData, attempts in normalizedActions:
+                        nextAttempts = attempts + 1
+                        if nextAttempts < DEAD_LETTER_MAX_ATTEMPTS:
+                            try:
+                                self.retryQueue.put_nowait((actType, actData, nextAttempts))
+                                if self.metricsTracker:
+                                    self.metricsTracker.incrementRetryEnqueued()
+                            except asyncio.QueueFull:
+                                await self._persistDeadLetter(actType, actData, nextAttempts, failedError)
+                        else:
+                            await self._persistDeadLetter(actType, actData, nextAttempts, failedError)
+                    if not self.writeConn or not self.isReady:
+                        logger.warning("Database write connection is unavailable; worker will exit for watchdog recovery")
+                        return
             except asyncio.CancelledError:
-                break
+                raise
             except Exception as workerError:
                 logger.error(f"Error in database worker loop: {str(workerError)}")
                 await asyncio.sleep(1)
+            finally:
+                self.isBatchActive = False
+                for qName, _ in trackedItems:
+                    if qName == "retry":
+                        self.retryQueue.task_done()
+                    else:
+                        self.dbQueue.task_done()
 
     def getStartupMetadata(self):
         try:
@@ -345,65 +461,76 @@ class DatabaseManager:
             return oldestId, {row[0]: row[1] for row in rows}
         except Exception as ex:
             logger.error(f"Error fetching startup metadata combo: {str(ex)}")
-            return None, {}
+            return None, None
 
-    def getMessagesFromId(self, channelId, minId):
+    def getChannelRowsAfter(self, channelId, afterId, limit=500):
         try:
             cursor = self.sharedReadConn.cursor()
-            query = "SELECT authorId, authorName, authorAvatar, content, attachments, replyReference, contentTypes, messageId FROM cachedMessages WHERE channelId = ? AND messageId >= ?"
-            cursor.execute(query, (channelId, minId))
+            cursor.execute(
+                "SELECT m.messageId, m.authorId, m.authorName, m.authorAvatar, m.content, m.attachments, m.replyReference, "
+                "r.content, m.contentTypes "
+                "FROM cachedMessages AS m "
+                "LEFT JOIN cachedMessages AS r ON r.messageId = CAST(CASE WHEN json_valid(m.replyReference) THEN json_extract(m.replyReference, '$.messageId') END AS INTEGER) "
+                "WHERE m.channelId = ? AND m.messageId > ? ORDER BY m.messageId ASC LIMIT ?",
+                (channelId, afterId, limit)
+            )
+            rows = cursor.fetchall()
+            cursor.close()
+            return rows
+        except Exception as ex:
+            logger.error(f"Error reading cached rows after {afterId} for channel {channelId}: {str(ex)}")
+            return None
+
+    def getMessagesFromId(self, channelId, minId, limit=500):
+        try:
+            cursor = self.sharedReadConn.cursor()
+            query = (
+                "SELECT authorId, authorName, authorAvatar, content, attachments, replyReference, contentTypes, messageId, updatedAt "
+                "FROM cachedMessages WHERE channelId = ? AND messageId >= ? ORDER BY messageId ASC LIMIT ?"
+            )
+            cursor.execute(query, (channelId, minId, limit))
             rows = cursor.fetchall()
             cursor.close()
             cacheMap = {}
             for row in rows:
                 if row[7] is not None:
-                    cacheMap[row[7]] = row[:7]
+                    cacheMap[row[7]] = row[:7] + (row[8],)
             return cacheMap
         except Exception as ex:
             logger.error(f"Error reading messages from ID {minId} for channel {channelId}: {str(ex)}")
-            return {}
+            return None
 
     def getMessage(self, messageId):
-        conn = None
         try:
-            conn = self.getReadConnection()
-            dbCursor = conn.cursor()
-            dbCursor.execute("SELECT messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar, channelId, channelName, parentChannelName, content, attachments, stickers, embeds, replyReference, messageType, contentTypes FROM cachedMessages WHERE messageId = ?", (messageId,))
-            dataRow = dbCursor.fetchone()
-            dbCursor.close()
+            cursor = self.getSharedReadCursor()
+            cursor.execute("SELECT messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar, channelId, channelName, parentChannelName, content, attachments, stickers, embeds, replyReference, messageType, contentTypes FROM cachedMessages WHERE messageId = ?", (messageId,))
+            dataRow = cursor.fetchone()
+            cursor.close()
             return dataRow
         except Exception as executionException:
             logger.error(f"Error reading message {messageId}: {str(executionException)}")
             return None
-        finally:
-            if conn:
-                conn.close()
 
     def getMessagesBulk(self, messageIds):
         if not messageIds:
             return {}
-        conn = None
         try:
-            conn = self.getReadConnection()
-            dbCursor = conn.cursor()
+            cursor = self.getSharedReadCursor()
             result = {}
             chunkSize = 900
             idList = list(messageIds)
             for i in range(0, len(idList), chunkSize):
                 chunk = idList[i:i + chunkSize]
                 sqlPlaceholders = ", ".join(["?"] * len(chunk))
-                sqlQuery = f"SELECT messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar, channelId, channelName, parentChannelName, content, attachments, stickers, embeds, replyReference, messageType, contentTypes FROM cachedMessages WHERE messageId IN ({sqlPlaceholders})"
-                dbCursor.execute(sqlQuery, chunk)
-                for row in dbCursor.fetchall():
+                sqlQuery = f"SELECT messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar, channelId, channelName, parentChannelName, content, attachments, stickers, embeds, replyReference, messageType, contentTypes, updatedAt FROM cachedMessages WHERE messageId IN ({sqlPlaceholders})"
+                cursor.execute(sqlQuery, chunk)
+                for row in cursor.fetchall():
                     result[row[0]] = row
-            dbCursor.close()
+            cursor.close()
             return result
         except Exception as executionException:
             logger.error(f"Error bulk reading messages: {str(executionException)}")
             return {}
-        finally:
-            if conn:
-                conn.close()
 
     def getTotalMessageCount(self):
         try:
@@ -416,17 +543,64 @@ class DatabaseManager:
             logger.error(f"Error counting total messages: {str(ex)}")
             return 0
 
-    async def flushAndClose(self):
+    def getChannelScanStates(self):
         try:
-            await asyncio.wait_for(self.dbQueue.join(), timeout=30.0)
-        except asyncio.TimeoutError:
-            logger.warning(f"DB queue drain timed out; {self.dbQueue.qsize()} actions unprocessed")
-        if self.workerTask:
+            cursor = self.sharedReadConn.cursor()
+            cursor.execute("SELECT channelId, lastFullSweepAt FROM channelScanState")
+            rows = cursor.fetchall()
+            cursor.close()
+            return {row[0]: row[1] for row in rows}
+        except Exception as ex:
+            logger.error(f"Error reading channel scan state: {str(ex)}")
+            return {}
+
+    def _writeChannelScanStates(self, entries):
+        cursor = self.writeConn.cursor()
+        cursor.executemany(
+            "INSERT INTO channelScanState (channelId, lastFullSweepAt) VALUES (?, ?) "
+            "ON CONFLICT(channelId) DO UPDATE SET lastFullSweepAt = excluded.lastFullSweepAt",
+            entries
+        )
+        self.writeConn.commit()
+        cursor.close()
+
+    async def saveChannelScanStates(self, entries):
+        if not entries:
+            return
+        try:
+            async with self.writeLock:
+                await asyncio.to_thread(self._writeChannelScanStates, entries)
+        except Exception as ex:
+            logger.error(f"Error saving channel scan state: {str(ex)}")
+
+    def getOldestMessageDate(self):
+        try:
+            cursor = self.sharedReadConn.cursor()
+            cursor.execute("SELECT MIN(messageId) FROM cachedMessages")
+            row = cursor.fetchone()
+            cursor.close()
+            return row[0] if row else None
+        except Exception as ex:
+            logger.error(f"Error reading oldest message id: {str(ex)}")
+            return None
+
+    async def flushAndClose(self):
+        workerAlive = self.workerTask is not None and not self.workerTask.done()
+        if workerAlive:
+            for queue, label in ((self.dbQueue, "DB"), (self.retryQueue, "retry")):
+                try:
+                    await asyncio.wait_for(queue.join(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"{label} queue drain timed out; {queue.qsize()} actions unprocessed")
+        else:
+            logger.warning(f"DB worker not running; {self.dbQueue.qsize()} db and {self.retryQueue.qsize()} retry actions unprocessed")
+        if self.workerTask and not self.workerTask.done():
             self.workerTask.cancel()
             try:
                 await self.workerTask
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
+        self.isReady = False
         if self.sharedReadConn:
             self.sharedReadConn.close()
         if self.writeConn:

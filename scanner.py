@@ -10,79 +10,132 @@ import gc
 
 logger = logging.getLogger("MacbLogger")
 
+EDIT_COMPARE_CHUNK = 250
+FULL_SWEEP_INTERVAL_SECONDS = 24 * 3600
+RECENT_WINDOW_LIMIT = 100
+
+# shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
+# shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
+
+
 def cleanAttachmentUrl(urlStr):
     if not urlStr:
         return ""
     return urlStr.split("?")[0]
 
 
-def extractScanTuple(msg, channel):
+def buildReplyRef(message):
+    if message.reference and message.reference.message_id:
+        return {"messageId": message.reference.message_id, "channelId": message.reference.channel_id}
+    return {}
+
+
+def extractScanTuple(msg, channel, updatedAt):
     attachmentsList = [att.url for att in msg.attachments]
     contentTypesList = [att.content_type for att in msg.attachments]
     stickersList = [st.url for st in msg.stickers] if hasattr(msg, "stickers") else []
     embedsData = [emb.to_dict() for emb in msg.embeds]
-    replyRef = {"messageId": msg.reference.message_id, "channelId": msg.reference.channel_id} if msg.reference and msg.reference.message_id else {}
     avatarUrl = msg.author.display_avatar.url if msg.author.display_avatar else ""
-    authorDisplayName = getattr(msg.author, "display_name", "")
-    authorGlobalName = getattr(msg.author, "global_name", "")
-    parentName = getattr(channel, "parent", None).name if getattr(channel, "parent", None) else ""
     return (
-        msg.id, msg.author.id, msg.author.name, authorDisplayName, authorGlobalName, avatarUrl,
-        channel.id, channel.name, parentName,
+        msg.id, msg.author.id, msg.author.name, getattr(msg.author, "display_name", ""),
+        getattr(msg.author, "global_name", ""), avatarUrl,
+        channel.id, channel.name, getattr(getattr(channel, "parent", None), "name", ""),
         msg.content, json.dumps(attachmentsList), json.dumps(stickersList), json.dumps(embedsData),
-        json.dumps(replyRef), msg.type.value if hasattr(msg.type, "value") else 0, json.dumps(contentTypesList),
-        msg.created_at.timestamp()
+        json.dumps(buildReplyRef(msg)), msg.type.value if hasattr(msg.type, "value") else 0,
+        json.dumps(contentTypesList), updatedAt
     )
 
 
-def checkMessageEditStatus(dbContent, discordMsg):
-    oldContent = dbContent if dbContent is not None else ""
-    newContent = discordMsg.content if discordMsg.content is not None else ""
-    return oldContent != newContent
+def compareMessage(dbRow, msg):
+    dbContent, dbAttachmentsRaw, dbReplyRefRaw, dbContentTypesRaw = dbRow[9], dbRow[10], dbRow[13], dbRow[15]
+    try:
+        cleanDbAtts = [cleanAttachmentUrl(u) for u in (json.loads(dbAttachmentsRaw) if dbAttachmentsRaw else [])]
+    except Exception:
+        cleanDbAtts = []
+    cleanCurrentAtts = [cleanAttachmentUrl(att.url) for att in msg.attachments]
+    try:
+        dbTypes = json.loads(dbContentTypesRaw) if dbContentTypesRaw else []
+    except Exception:
+        dbTypes = []
+    currentTypes = [att.content_type for att in msg.attachments]
+    try:
+        dbReplyId = (json.loads(dbReplyRefRaw) if dbReplyRefRaw else {}).get("messageId")
+    except Exception:
+        dbReplyId = None
+    currentReplyId = msg.reference.message_id if msg.reference else None
+    changed = []
+    if (dbContent if dbContent is not None else "") != (msg.content if msg.content is not None else ""):
+        changed.append("content")
+    if cleanDbAtts != cleanCurrentAtts:
+        changed.append("attachments")
+    if dbTypes != currentTypes:
+        changed.append("contentTypes")
+    if dbReplyId != currentReplyId:
+        changed.append("reply")
+    return changed
+
 
 class StartupScanner:
     def __init__(self, bot):
         self.bot = bot
         self.totalChannels = 0
         self.channelsCompleted = 0
-        self.lastLogTime = 0
-        self.scanAcceptedLogs = 0
-        self.scanFailedLogs = 0
+
+    async def collectChannels(self, guild):
+        channels = [ch for ch in guild.text_channels if ch.permissions_for(guild.me).read_message_history]
+        seenThreads = set()
+        for thread in guild.threads:
+            try:
+                if thread.permissions_for(guild.me).read_message_history:
+                    channels.append(thread)
+                    seenThreads.add(thread.id)
+            except Exception:
+                continue
+        for channel in list(channels):
+            if not hasattr(channel, "archived_threads"):
+                continue
+            try:
+                async for thread in channel.archived_threads(limit=None):
+                    if thread.id in seenThreads:
+                        continue
+                    if thread.permissions_for(guild.me).read_message_history:
+                        channels.append(thread)
+                        seenThreads.add(thread.id)
+            except Exception as threadEx:
+                logger.debug(f"Archived thread listing skipped for channel {channel.id}: {str(threadEx)}")
+        return channels
 
     async def executeScan(self, guild):
         startTime = time.perf_counter()
         self.bot.isScanning = True
         await self.bot.updateBotPresence(isSyncing=True)
-        
+
         oldestId, latestMessagesMap = await asyncio.to_thread(self.bot.databaseManager.getStartupMetadata)
+        if latestMessagesMap is None:
+            logger.critical("Could not read startup metadata; skipping scan instead of treating the database as empty")
+            self.bot.isScanning = False
+            return
         isFirstScan = not latestMessagesMap
-        
-        if isFirstScan:
-            print(getLocaleString("loadingDbFirst"))
-        else:
-            print(getLocaleString("loadingDbSync"))
-            
+        print(getLocaleString("loadingDbFirst") if isFirstScan else getLocaleString("loadingDbSync"))
+
         if oldestId:
             try:
-                oldestInt = int(oldestId)
-                timestampMs = (oldestInt >> 22) + 1420070400000
-                self.bot.globalOldestDate = datetime.fromtimestamp(timestampMs / 1000, tz=timezone.utc)
+                self.bot.globalOldestDate = datetime.fromtimestamp((int(oldestId) >> 22) / 1000 + 1420070400, tz=timezone.utc)
             except Exception:
                 pass
-            
-        textChannels = [ch for ch in guild.text_channels if ch.permissions_for(guild.me).read_message_history]
+
+        textChannels = await self.collectChannels(guild)
         self.bot.totalCachedMessages = 0
         self.bot.currentBootScanned = 0
         self.totalChannels = len(textChannels)
         self.channelsCompleted = 0
-        self.lastLogTime = time.perf_counter()
-        
+
         channelQueue = asyncio.Queue()
         for channel in textChannels:
             channelQueue.put_nowait(channel)
-            
+
         scanSemaphore = asyncio.Semaphore(config.maxParallelScans)
-        workerCount = min(config.maxParallelScans, 28)
+        workerCount = max(1, min(config.maxParallelScans, 28))
         scanDoneEvent = asyncio.Event()
 
         async def progressTicker():
@@ -96,207 +149,120 @@ class StartupScanner:
                     pass
 
         tickerTask = asyncio.create_task(progressTicker())
-        
+
         async def worker():
-            while not channelQueue.empty():
+            while True:
                 try:
                     channel = channelQueue.get_nowait()
                 except asyncio.QueueEmpty:
-                    break
-                async with scanSemaphore:
-                    await self.scanChannelAdaptive(channel, latestMessagesMap.get(channel.id), isFirstScan)
-                channelQueue.task_done()
-                
+                    return
+                try:
+                    async with scanSemaphore:
+                        await self.scanChannelAdaptive(channel, latestMessagesMap.get(channel.id))
+                finally:
+                    channelQueue.task_done()
+
         workers = [asyncio.create_task(worker()) for _ in range(workerCount)]
-        await asyncio.gather(*workers)
-        scanDoneEvent.set()
-        await tickerTask
-        
+        try:
+            results = await asyncio.gather(*workers, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    logger.error(f"Scan worker failed: {str(result)}")
+        finally:
+            scanDoneEvent.set()
+            try:
+                await tickerTask
+            except Exception:
+                pass
+
         elapsed = max(time.perf_counter() - startTime, 0.001)
         speed = self.bot.currentBootScanned / elapsed
         print(f"{getLocaleString('channelsProgressStr', completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed):<75}", end="", flush=True)
         print()
-        duration = time.perf_counter() - startTime
-        self.bot.totalScanTimeStr = f"{duration:.2f}"
+        self.bot.totalScanTimeStr = f"{time.perf_counter() - startTime:.2f}"
         self.bot.isScanning = False
         self.bot.scanComplete = True
-        
+
+        newOldestId = await asyncio.to_thread(self.bot.databaseManager.getOldestMessageDate)
+        self.bot.globalOldestDate = (
+            datetime.fromtimestamp((int(newOldestId) >> 22) / 1000 + 1420070400, tz=timezone.utc) if newOldestId else None
+        )
         self.bot.totalCachedMessages = await asyncio.to_thread(self.bot.databaseManager.getTotalMessageCount)
         await self.bot.updateBotPresence(self.bot.totalCachedMessages)
-        
-        if isFirstScan:
-            print(getLocaleString("scanCompleteFirstStr", count=self.bot.currentBootScanned, time=self.bot.totalScanTimeStr))
-        else:
-            print(getLocaleString("scanCompleteSyncStr", count=self.bot.currentBootScanned, time=self.bot.totalScanTimeStr))
-            
-        oldestDateText = getLocaleString("empty")
-        if self.bot.globalOldestDate:
-            oldestDateText = self.bot.globalOldestDate.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+
+        print(getLocaleString("scanCompleteFirstStr" if isFirstScan else "scanCompleteSyncStr", count=self.bot.currentBootScanned, time=self.bot.totalScanTimeStr))
+        oldestDateText = self.bot.globalOldestDate.astimezone().strftime("%d/%m/%Y %H:%M:%S") if self.bot.globalOldestDate else getLocaleString("empty")
         print(getLocaleString("oldestMsgStr", date=oldestDateText))
         print()
-        
         gc.collect()
 
-    async def scanChannelAdaptive(self, channel, maxLocalId, isFirstScan):
-        localMsgCount = 0
+    async def flushBatch(self, channel, batch):
+        if not batch:
+            return
+        saved = await self.bot.databaseManager.enqueueAction("bulkSave", list(batch))
+        if not saved:
+            logger.error(f"Scan save dropped for channel {channel.id} ({len(batch)} messages)")
+        batch.clear()
+
+    async def scanChannelAdaptive(self, channel, maxLocalId):
         try:
-            if isinstance(channel, discord.Thread) and channel.archived:
+            if getattr(channel, "archived", False) and not hasattr(channel, "history"):
                 return
+            scanStates = await asyncio.to_thread(self.bot.databaseManager.getChannelScanStates)
+            lastSweep = scanStates.get(channel.id, 0.0)
+            doFullSweep = (time.time() - lastSweep) >= FULL_SWEEP_INTERVAL_SECONDS
+            scanStartedAt = time.time()
+            fetchedIds = set()
+            saveBatch = []
+            compareBatch = []
+            offlineEdits = []
 
-            if isFirstScan:
-                chunkTuples = []
-                async for msg in channel.history(limit=None, oldest_first=False):
-                    if msg.author.bot:
-                        continue
-                    localMsgCount += 1
-                    self.bot.currentBootScanned += 1
-                    msgTuple = extractScanTuple(msg, channel)
-                    chunkTuples.append(msgTuple)
-                    if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
-                        self.bot.globalOldestDate = msg.created_at
-                    if len(chunkTuples) >= 250:
-                        await self.bot.databaseManager.enqueueAction("bulkSave", chunkTuples)
-                        chunkTuples = []
-                if chunkTuples:
-                    await self.bot.databaseManager.enqueueAction("bulkSave", chunkTuples)
-                return
-
-            fetchedMessagesList = []
-            async for msg in channel.history(limit=100, oldest_first=False):
+            if doFullSweep:
+                historySource = channel.history(limit=None, oldest_first=False)
+            else:
+                historySource = channel.history(limit=RECENT_WINDOW_LIMIT, oldest_first=False)
+            async for msg in historySource:
                 if msg.author.bot:
                     continue
-                localMsgCount += 1
+                if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
+                    self.bot.globalOldestDate = msg.created_at
+                fetchedIds.add(msg.id)
+                if self.bot.botEvents.isLiveMessage(msg.id):
+                    continue
                 self.bot.currentBootScanned += 1
-                fetchedMessagesList.append(msg)
+                if maxLocalId is not None and msg.id <= maxLocalId:
+                    compareBatch.append(msg)
+                    if len(compareBatch) >= EDIT_COMPARE_CHUNK:
+                        offlineEdits.extend(await self.compareChunk(compareBatch, scanStartedAt))
+                        compareBatch.clear()
+                    continue
+                saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
+                for attachment in msg.attachments:
+                    self.bot.mediaManager.scheduleCache(attachment.url)
+                if len(saveBatch) >= config.scanChunkSize:
+                    await self.flushBatch(channel, saveBatch)
 
-            if maxLocalId:
-                async for extraMsg in channel.history(after=discord.Object(id=maxLocalId), limit=None, oldest_first=True):
-                    if extraMsg.author.bot:
+            if maxLocalId is not None:
+                async for msg in channel.history(after=discord.Object(id=maxLocalId), limit=None, oldest_first=True):
+                    if msg.author.bot or msg.id in fetchedIds:
                         continue
-                    localMsgCount += 1
+                    if self.bot.botEvents.isLiveMessage(msg.id):
+                        continue
+                    fetchedIds.add(msg.id)
                     self.bot.currentBootScanned += 1
-                    fetchedMessagesList.append(extraMsg)
-
-
-            if not fetchedMessagesList:
-                return
-                
-            minFetchedId = min(m.id for m in fetchedMessagesList)
-            localCacheMap = {}
-            if maxLocalId:
-                localCacheMap = await asyncio.to_thread(self.bot.databaseManager.getMessagesFromId, channel.id, minFetchedId)
-                
-            channelMessagesList = []
-            dbUpdatesList = []
-            offlineEditsCollected = []
-            offlineDeletesCollected = []
-            fetchedIdsSet = set()
-            
-            for msg in fetchedMessagesList:
-                msgId = msg.id
-                fetchedIdsSet.add(msgId)
-                
-                if maxLocalId and msgId <= maxLocalId:
-                    dbRow = localCacheMap.get(msgId)
-                    if dbRow:
-                        dbAuthorId, dbAuthorName, dbAuthorAvatar, dbContent, dbAttachmentsRaw, dbReplyRefRaw, dbContentTypesRaw = dbRow
-                        currentAttachmentsRaw = json.dumps([att.url for att in msg.attachments]) if msg.attachments else "[]"
-                        currentContentTypesRaw = json.dumps([att.content_type for att in msg.attachments]) if msg.attachments else "[]"
-                        currentReplyRefRaw = json.dumps({"messageId": msg.reference.message_id, "channelId": msg.reference.channel_id} if msg.reference and msg.reference.message_id else {})
-
-                        try:
-                            rawDbAttList = json.loads(dbAttachmentsRaw) if dbAttachmentsRaw else []
-                            cleanDbAtts = [cleanAttachmentUrl(u) for u in rawDbAttList]
-                        except Exception:
-                            cleanDbAtts = []
-                        cleanCurrentAtts = [cleanAttachmentUrl(att.url) for att in msg.attachments]
-                        
-                        try:
-                            rawDbTypesList = json.loads(dbContentTypesRaw) if dbContentTypesRaw else []
-                            cleanDbTypesList = rawDbTypesList
-                        except Exception:
-                            cleanDbTypesList = []
-                        currentTypesList = [att.content_type for att in msg.attachments]
-                        
-                        dbReplyId = None
-                        try:
-                            parsedReply = json.loads(dbReplyRefRaw) if dbReplyRefRaw else {}
-                            dbReplyId = parsedReply.get("messageId")
-                        except Exception:
-                            dbReplyId = None
-                        currentReplyId = msg.reference.message_id if msg.reference else None
-                        
-                        isContentModified = checkMessageEditStatus(dbContent, msg)
-                        isAttachmentsEqual = (cleanDbAtts == cleanCurrentAtts)
-                        isContentTypesEqual = (cleanDbTypesList == currentTypesList)
-                        isReplyEqual = (dbReplyId == currentReplyId)
-                        
-                        if isContentModified or not (isAttachmentsEqual and isContentTypesEqual and isReplyEqual):
-                            dbUpdatesList.append((msg.content, currentAttachmentsRaw, currentContentTypesRaw, msg.created_at.timestamp(), msgId, msg.created_at.timestamp()))
-                            avatarUrl = msg.author.display_avatar.url if msg.author.display_avatar else ""
-                            offlineEditsCollected.append({
-                                "messageId": msgId,
-                                "authorId": msg.author.id,
-                                "authorName": msg.author.name,
-                                "authorAvatar": avatarUrl,
-                                "oldContent": dbContent if dbContent is not None else "",
-                                "newContent": msg.content if msg.content is not None else "",
-                                "contentTypes": currentContentTypesRaw
-                            })
-                else:
-                    msgTuple = extractScanTuple(msg, channel)
-                    channelMessagesList.append(msgTuple)
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                         self.bot.globalOldestDate = msg.created_at
-                        
-            if channelMessagesList:
-                await self.bot.databaseManager.enqueueAction("bulkSave", channelMessagesList)
-            if dbUpdatesList:
-                await self.bot.databaseManager.enqueueAction("bulkUpdateOffline", dbUpdatesList)
-                self.bot.hourlyEditedMessages += len(dbUpdatesList)
-                self.bot.totalEditedMessages += len(dbUpdatesList)
-            if maxLocalId and localCacheMap:
-                activeLiveIds = set(getattr(self.bot.botEvents, "activeLiveEventMessageIds", []))
-                for cId in localCacheMap.keys():
-                    if cId and cId not in fetchedIdsSet and cId not in activeLiveIds:
-                        dbRow = localCacheMap[cId]
-                        attachmentsList = []
-                        try:
-                            attachmentsList = json.loads(dbRow[4]) if dbRow[4] else []
-                        except Exception:
-                            pass
-                        replyRef = {}
-                        try:
-                            replyRef = json.loads(dbRow[5]) if dbRow[5] else {}
-                        except Exception:
-                            pass
-                        offlineDeletesCollected.append({
-                            "messageId": cId,
-                            "authorId": dbRow[0],
-                            "authorName": dbRow[1],
-                            "authorAvatar": dbRow[2],
-                            "content": dbRow[3],
-                            "attachments": attachmentsList,
-                            "replyReference": replyRef,
-                            "contentTypes": dbRow[6],
-                            "isOffline": True
-                        })
-                        
-            if offlineDeletesCollected:
-                await self.bot.databaseManager.enqueueAction("bulkDelete", [d["messageId"] for d in offlineDeletesCollected])
-                self.bot.hourlyDeletedMessages += len(offlineDeletesCollected)
-                self.bot.totalDeletedMessages += len(offlineDeletesCollected)
-                
-            if offlineEditsCollected:
-                for edit in offlineEditsCollected:
-                    waitCount = 0
-                    while self.bot.logDispatcher.logQueue.qsize() >= int(config.maxLogQueueSize * 0.50):
-                        await asyncio.sleep(0.25)
-                        waitCount += 1
-                        if waitCount > 120:
-                            logger.warning("Log queue saturated during offline edits; spooling via DLQ fallback")
-                            break
-                    editPayload = {
+                    saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
+                    if len(saveBatch) >= config.scanChunkSize:
+                        await self.flushBatch(channel, saveBatch)
+
+            await self.flushBatch(channel, saveBatch)
+            offlineEdits.extend(await self.compareChunk(compareBatch, scanStartedAt))
+            compareBatch.clear()
+
+            if offlineEdits:
+                for edit in offlineEdits:
+                    await self.bot.logDispatcher.enqueueLogAction({
                         "logType": "offlineEdit",
                         "channelId": channel.id,
                         "messageId": edit["messageId"],
@@ -305,36 +271,110 @@ class StartupScanner:
                         "authorAvatar": edit["authorAvatar"],
                         "oldContent": edit["oldContent"],
                         "newContent": edit["newContent"],
-                        "contentTypes": edit.get("contentTypes", "[]")
-                    }
-                    accepted = await self.bot.logDispatcher.enqueueLogAction(editPayload)
-                    if accepted:
-                        self.scanAcceptedLogs += 1
-                    else:
-                        self.scanFailedLogs += 1
-            if offlineDeletesCollected:
-                for item in offlineDeletesCollected:
-                    waitCount = 0
-                    while self.bot.logDispatcher.logQueue.qsize() >= int(config.maxLogQueueSize * 0.50):
-                        await asyncio.sleep(0.25)
-                        waitCount += 1
-                        if waitCount > 120:
-                            logger.warning("Log queue saturated during offline deletes; spooling via DLQ fallback")
-                            break
-                    deletePayload = {
-                        "logType": "offlineDelete",
-                        "channelId": channel.id,
-                        "messageData": item
-                    }
-                    accepted = await self.bot.logDispatcher.enqueueLogAction(deletePayload)
-                    if accepted:
-                        self.scanAcceptedLogs += 1
-                    else:
-                        self.scanFailedLogs += 1
+                        "contentTypes": edit["contentTypes"],
+                        "changedFields": edit["changedFields"]
+                    })
+                self.bot.hourlyEditedMessages += len(offlineEdits)
+                self.bot.totalEditedMessages += len(offlineEdits)
+
+            await self.bot.databaseManager.saveChannelScanStates([(channel.id, time.time())])
+            if maxLocalId is None:
+                return
+
+            pendingDeletes = []
+            cursorId = 0
+            while True:
+                rows = await asyncio.to_thread(
+                    self.bot.databaseManager.getChannelRowsAfter, channel.id, cursorId, 500
+                )
+                if rows is None:
+                    logger.critical(f"Could not read cached rows for channel {channel.id}; skipping delete reconciliation")
+                    return
+                if not rows:
+                    break
+                for row in rows:
+                    rowId = row[0]
+                    cursorId = max(cursorId, rowId)
+                    if rowId in fetchedIds or self.bot.botEvents.isLiveMessage(rowId):
+                        continue
+                    # shortcut: after a partial (recent-window) sweep only ids inside the fetched range are provably absent; upgrade with a full sweep when delete coverage matters
+                    if not doFullSweep and (not fetchedIds or rowId < min(fetchedIds)):
+                        continue
+                    pendingDeletes.append({
+                        "messageId": rowId,
+                        "authorId": row[1],
+                        "authorName": row[2],
+                        "authorAvatar": row[3],
+                        "content": row[4],
+                        "attachments": json.loads(row[5]) if row[5] else [],
+                        "replyReference": json.loads(row[6]) if row[6] else {},
+                        "replyContent": row[7],
+                        "contentTypes": row[8],
+                        "isOffline": True
+                    })
+                if len(pendingDeletes) >= 200:
+                    await self.dispatchDeleteBatch(channel, pendingDeletes)
+                    pendingDeletes = []
+            await self.dispatchDeleteBatch(channel, pendingDeletes)
         except discord.Forbidden:
-            logger.warning(f"Forbidden to read history for channel {channel.id}; skipping deletion reconciliation")
+            logger.warning(f"Forbidden to read history for channel {channel.id}; skipping scan")
         except Exception as scanEx:
             logger.error(f"Error scanning channel history for {channel.id}: {str(scanEx)}")
         finally:
             self.channelsCompleted += 1
-
+
+    async def compareChunk(self, messages, scanStartedAt):
+        if not messages:
+            return []
+        rows = await asyncio.to_thread(
+            self.bot.databaseManager.getMessagesBulk, [msg.id for msg in messages]
+        )
+        edits = []
+        for msg in messages:
+            dbRow = rows.get(msg.id)
+            if not dbRow:
+                continue
+            if self.bot.botEvents.isLiveMessage(msg.id):
+                continue
+            if dbRow[16] is not None and dbRow[16] > scanStartedAt:
+                continue
+            changed = compareMessage(dbRow, msg)
+            if not changed:
+                continue
+            edits.append({
+                "messageId": msg.id,
+                "authorId": msg.author.id,
+                "authorName": msg.author.name,
+                "authorAvatar": msg.author.display_avatar.url if msg.author.display_avatar else "",
+                "oldContent": dbRow[9] if dbRow[9] is not None else "",
+                "newContent": msg.content if msg.content is not None else "",
+                "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
+                "changedFields": changed
+            })
+            await self.bot.databaseManager.enqueueAction(
+                "updateFields",
+                (msg.id, {
+                    "content": msg.content,
+                    "attachments": json.dumps([att.url for att in msg.attachments]),
+                    "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
+                    "replyReference": json.dumps(buildReplyRef(msg)),
+                    "updatedAt": self.bot.databaseManager.nextStamp()
+                })
+            )
+        return edits
+
+    async def dispatchDeleteBatch(self, channel, deletes):
+        if not deletes:
+            return
+        for item in deletes:
+            await self.bot.logDispatcher.enqueueLogAction({
+                "logType": "offlineDelete",
+                "channelId": channel.id,
+                "messageData": item
+            })
+        saved = await self.bot.databaseManager.enqueueAction("bulkDelete", [d["messageId"] for d in deletes])
+        if saved:
+            self.bot.hourlyDeletedMessages += len(deletes)
+            self.bot.totalDeletedMessages += len(deletes)
+        else:
+            logger.error(f"Offline delete batch not persisted for channel {channel.id} ({len(deletes)} messages)")

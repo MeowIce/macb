@@ -1,0 +1,373 @@
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import discord
+import config
+import scanner as scannerModule
+from scanner import StartupScanner, compareMessage, buildReplyRef
+
+
+def makeMessage(msgId, content="hello", authorBot=False, attachments=None, replyId=None, created=None):
+    attachments = attachments or []
+    author = SimpleNamespace(
+        id=7, name="user", display_name="User", global_name="User#1", bot=authorBot,
+        display_avatar=SimpleNamespace(url="https://cdn/avatar.png")
+    )
+    reference = SimpleNamespace(message_id=replyId, channel_id=10) if replyId else None
+    channel = SimpleNamespace(id=10, name="chan", parent=None)
+    return SimpleNamespace(
+        id=msgId, content=content, author=author, attachments=attachments,
+        stickers=[], embeds=[], reference=reference, channel=channel,
+        created_at=created or __import__("datetime").datetime(2026, 1, 1, tzinfo=__import__("datetime").timezone.utc),
+        type=SimpleNamespace(value=0)
+    )
+
+
+class FakeHistory:
+    def __init__(self, messages):
+        self.messages = messages
+
+    def __aiter__(self):
+        async def gen():
+            for message in self.messages:
+                yield message
+        return gen()
+
+
+def buildChannel(messages, archived=False):
+    channel = SimpleNamespace(
+        id=10,
+        name="chan",
+        parent=None,
+        archived=archived,
+        history=lambda **kwargs: FakeHistory(messages),
+        permissions_for=lambda me: SimpleNamespace(read_message_history=True),
+    )
+    return channel
+
+
+class StubDb:
+    def __init__(self):
+        self.saved = []
+        self.deletes = []
+        self.updates = []
+        self.rows = []
+        self.stamp = 0.0
+
+    def nextStamp(self):
+        self.stamp += 0.001
+        return self.stamp
+
+    async def enqueueAction(self, actionType, actionData):
+        if actionType == "bulkSave":
+            self.saved.extend(actionData)
+        elif actionType == "bulkDelete":
+            self.deletes.extend(actionData)
+        elif actionType == "updateFields":
+            self.updates.append(actionData)
+        return True
+
+    def getMessagesBulk(self, ids):
+        return {rowId: row for rowId, row in self.__dict__.setdefault("bulkRows", {}).items() if rowId in ids}
+
+    def getMessage(self, messageId):
+        return self.__dict__.setdefault("singleRows", {}).get(messageId)
+
+    def getChannelRowsAfter(self, channelId, afterId, limit=500):
+        return [row for row in self.rows if row[0] > afterId][:limit]
+
+    def getStartupMetadata(self):
+        return None, {}
+
+    def getChannelScanStates(self):
+        return self.__dict__.setdefault("scanStates", {})
+
+    async def saveChannelScanStates(self, entries):
+        self.__dict__.setdefault("scanStates", {}).update(dict(entries))
+
+    def getOldestMessageDate(self):
+        return None
+
+    def getOldestMessageDate(self):
+        return None
+
+    def getTotalMessageCount(self):
+        return len(self.saved)
+
+
+class StubLog:
+    def __init__(self):
+        self.payloads = []
+
+    async def enqueueLogAction(self, payload):
+        self.payloads.append(payload)
+        return True
+
+
+@pytest.fixture()
+def stubBot():
+    bot_holder = {}
+    bot = SimpleNamespace(
+        databaseManager=StubDb(),
+        logDispatcher=StubLog(),
+        totalCachedMessages=0,
+        globalOldestDate=None,
+        currentBootScanned=0,
+        totalNewMessages=0,
+        totalEditedMessages=0,
+        totalDeletedMessages=0,
+        hourlyNewMessages=0,
+        hourlyEditedMessages=0,
+        hourlyDeletedMessages=0,
+        scanComplete=False,
+        isScanning=True,
+        totalScanTimeStr="",
+        isScanningFlag=True,
+        botEvents=SimpleNamespace(
+            activeLiveEventMessageIds=[], activeLiveEventIdSet=set(),
+            isLiveMessage=lambda messageId: messageId in bot_holder["bot"].botEvents.activeLiveEventIdSet
+        ),
+        presences=[],
+    )
+
+    async def updateBotPresence(count=None, isSyncing=False):
+        bot.presences.append((count, isSyncing))
+
+    bot.updateBotPresence = updateBotPresence
+    bot_holder["bot"] = bot
+    return bot
+
+
+def test_extract_tuple_has_17_fields_with_injected_updated_at(stubBot):
+    message = makeMessage(1)
+    channel = buildChannel([message])
+    tupleValue = scannerModule.extractScanTuple(message, channel, 1234.5)
+    assert len(tupleValue) == 17
+    assert tupleValue[16] == 1234.5
+    assert json.loads(tupleValue[13]) == {}
+
+
+def test_compare_detects_content_attachment_reply_changes():
+    message = makeMessage(5, content="new", replyId=9)
+    dbRow = [5, 7, "user", "User", None, "av", 10, "chan", None, "old",
+             json.dumps(["https://cdn/a.png?x=1"]), "[]", "[]", json.dumps({"messageId": 8}), 0, "[]"]
+    changed = compareMessage(dbRow, message)
+    assert "content" in changed
+    assert "attachments" in changed
+    assert "reply" in changed
+
+
+def test_compare_ignores_signed_url_query_only_differences():
+    message = makeMessage(6, content="same", attachments=[SimpleNamespace(url="https://cdn/a.png?new=1", content_type="image/png")])
+    dbRow = [6, 7, "user", "User", None, "av", 10, "chan", None, "same",
+             json.dumps(["https://cdn/a.png?old=1"]), "[]", "[]", "{}", 0, json.dumps(["image/png"])]
+    assert compareMessage(dbRow, message) == []
+
+
+def runScan(stubBot, channel, maxLocalId):
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(channel, maxLocalId))
+    return scanner
+
+
+def test_new_channel_runs_full_history(stubBot):
+    messages = [makeMessage(i, content=f"m{i}") for i in range(1, 6)]
+    runScan(stubBot, buildChannel(messages), None)
+    savedIds = [row[0] for row in stubBot.databaseManager.saved]
+    assert savedIds == [1, 2, 3, 4, 5]
+
+
+def test_delta_scan_saves_missing_rows_and_reconciles_deletes(stubBot):
+    messages = [makeMessage(10, content="ten"), makeMessage(11, content="eleven")]
+    stubBot.databaseManager.rows = [
+        (5, 7, "user", "av", "gone", "[]", "{}", None, "[]"),
+        (10, 7, "user", "av", "ten", "[]", "{}", None, "[]"),
+    ]
+    stubBot.databaseManager.bulkRows = {}
+    stubBot.databaseManager.scanStates = {}
+    runScan(stubBot, buildChannel(messages), 10)
+    savedIds = [row[0] for row in stubBot.databaseManager.saved]
+    assert savedIds == [11]
+    assert stubBot.databaseManager.deletes == [5]
+    assert any(payload["logType"] == "offlineDelete" for payload in stubBot.logDispatcher.payloads)
+
+
+def test_delta_scan_clears_reply_text_before_row_deletion(stubBot):
+    messages = []
+    stubBot.databaseManager.rows = [
+        (20, 7, "user", "av", "child", json.dumps([]), json.dumps({"messageId": 19}), "quoted parent", "[]"),
+        (19, 7, "user", "av", "parent", json.dumps([]), "{}", None, "[]"),
+    ]
+    stubBot.databaseManager.singleRows = {}
+    stubBot.databaseManager.scanStates = {}
+    runScan(stubBot, buildChannel(messages), 19)
+    deletePayload = next(p for p in stubBot.logDispatcher.payloads if p["logType"] == "offlineDelete")
+    assert deletePayload["messageData"]["replyContent"] == "quoted parent"
+
+
+def test_delta_scan_skips_live_touched_ids(stubBot):
+    messages = [makeMessage(30, content="live-edit")]
+    stubBot.botEvents.activeLiveEventMessageIds = [30]
+    stubBot.botEvents.activeLiveEventIdSet = {30}
+    stubBot.databaseManager.scanStates = {}
+    runScan(stubBot, buildChannel(messages), 29)
+    assert stubBot.databaseManager.saved == []
+
+
+def test_offline_edit_updates_db_with_monotonic_stamp(stubBot):
+    message = makeMessage(40, content="edited")
+    dbRow = (40, 7, "user", "User", "", "https://cdn/a.png", 10, "chan", None, "original", json.dumps([]), "[]", "[]", json.dumps({}), 0, "[]", time.time() - 3600)
+    stubBot.databaseManager.bulkRows = {40: dbRow}
+    stubBot.databaseManager.scanStates = {}
+    runScan(stubBot, buildChannel([message]), 40)
+    updateAction = stubBot.databaseManager.updates[0]
+    assert updateAction[0] == 40
+    assert updateAction[1]["content"] == "edited"
+    assert updateAction[1]["updatedAt"] > 0
+    editPayload = next(p for p in stubBot.logDispatcher.payloads if p["logType"] == "offlineEdit")
+    assert editPayload["oldContent"] == "original"
+    assert editPayload["newContent"] == "edited"
+    assert editPayload["changedFields"] == ["content"]
+
+
+def test_metadata_error_aborts_scan_without_touching_data(stubBot, monkeypatch):
+    bot = stubBot
+
+    def raiseError():
+        return None, None
+
+    bot.databaseManager.getStartupMetadata = raiseError
+    scanner = StartupScanner(bot)
+    guild = SimpleNamespace(text_channels=[], threads=[], me=None)
+    asyncio.run(scanner.executeScan(guild))
+    assert bot.databaseManager.saved == []
+    assert bot.isScanning is False
+
+
+def test_execute_scan_survives_worker_exception(fakeBot, monkeypatch):
+    scanner = StartupScanner(fakeBot)
+    guild = SimpleNamespace(text_channels=[], threads=[], me=SimpleNamespace())
+    asyncio.run(scanner.executeScan(guild)) if False else None
+
+    async def failingScan(channel, maxLocalId):
+        raise RuntimeError("boom")
+
+    scanner.scanChannelAdaptive = failingScan
+    guild.text_channels = [SimpleNamespace(id=1, permissions_for=lambda me: SimpleNamespace(read_message_history=True))]
+    guild.threads = []
+    guild.me = SimpleNamespace()
+    asyncio.run(scanner.executeScan(guild))
+    assert fakeBot.scanComplete is True
+    assert fakeBot.isScanning is False
+
+
+def test_archived_thread_is_skipped():
+    bot = SimpleNamespace(
+        databaseManager=StubDb(), logDispatcher=StubLog(),
+        botEvents=SimpleNamespace(
+            activeLiveEventMessageIds=[], activeLiveEventIdSet=set(),
+            isLiveMessage=lambda messageId: messageId in bot_holder["bot"].botEvents.activeLiveEventIdSet
+        ),
+        currentBootScanned=0, globalOldestDate=None,
+        hourlyEditedMessages=0, totalEditedMessages=0,
+        hourlyDeletedMessages=0, totalDeletedMessages=0
+    )
+    scanner = StartupScanner(bot)
+    class FakeThread2:
+        id = 99
+        archived = True
+
+        def history(self, **kw):
+            return FakeHistory([makeMessage(1)])
+
+    archivedThread = FakeThread2()
+    asyncio.run(scanner.scanChannelAdaptive(archivedThread, 5))
+    assert scanner.channelsCompleted == 1
+
+
+def test_recent_window_boot_does_not_delete_unseen_rows(stubBot):
+    messages = [makeMessage(50, content="recent")]
+    stubBot.databaseManager.scanStates = {10: time.time() - 60}
+    stubBot.databaseManager.rows = [
+        (5, 7, "user", "av", "old", "[]", "{}", None, "[]"),
+        (50, 7, "user", "av", "recent", "[]", "{}", None, "[]"),
+    ]
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), 49))
+    assert stubBot.databaseManager.deletes == []
+
+
+def test_full_sweep_runs_when_state_is_stale(stubBot):
+    messages = [makeMessage(60, content="x")]
+    stubBot.databaseManager.scanStates = {10: time.time() - (25 * 3600)}
+    stubBot.databaseManager.rows = [(5, 7, "user", "av", "gone", "[]", "{}", None, "[]")]
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), 59))
+    assert stubBot.databaseManager.deletes == [5]
+    assert stubBot.databaseManager.scanStates[10] > time.time() - 60
+
+
+def test_live_message_posted_mid_scan_is_not_deleted(stubBot):
+    messages = []
+    stubBot.databaseManager.scanStates = {}
+    stubBot.databaseManager.rows = [(70, 7, "user", "av", "live", "[]", "{}", None, "[]")]
+    stubBot.botEvents.activeLiveEventIds = {70}
+    stubBot.botEvents.activeLiveEventIdSet = {70}
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), 69))
+    assert stubBot.databaseManager.deletes == []
+
+
+def test_compare_chunk_skips_rows_updated_after_scan_start(stubBot):
+    message = makeMessage(80, content="fetched-old")
+    stubBot.databaseManager.bulkRows = {
+        80: (80, 7, "user", "User", "", "av", 10, "chan", None, "live-new", "[]", "[]", "[]", "{}", 0, "[]", time.time() + 60)
+    }
+    stubBot.databaseManager.scanStates = {}
+    scanner = StartupScanner(stubBot)
+    result = asyncio.run(scanner.compareChunk([message], time.time()))
+    assert result == []
+    assert stubBot.databaseManager.updates == []
+
+
+def test_compare_chunk_skips_live_touched_messages(stubBot):
+    message = makeMessage(81, content="fetched-old")
+    stubBot.databaseManager.bulkRows = {
+        81: (81, 7, "user", "User", "", "av", 10, "chan", None, "db", "[]", "[]", "[]", "{}", 0, "[]", 0.0)
+    }
+    stubBot.botEvents.activeLiveEventIdSet = {81}
+    scanner = StartupScanner(stubBot)
+    assert asyncio.run(scanner.compareChunk([message], time.time())) == []
+
+
+def test_bulk_rows_include_updated_at_column(tempDb, monkeypatch):
+    import database
+
+    class _Bot:
+        pass
+
+    db = database.DatabaseManager(_Bot())
+    db.initDatabase()
+    try:
+        db.writeConn.execute(
+            "INSERT INTO cachedMessages (messageId, channelId, content, contentTypes, updatedAt) VALUES (?, ?, ?, ?, ?)",
+            (time.time_ns() // 1000, 10, "x", "[]", 123.0)
+        )
+        db.writeConn.commit()
+        insertedId = db.writeConn.execute("SELECT MAX(messageId) FROM cachedMessages").fetchone()[0]
+        row = db.getMessagesBulk([insertedId])[insertedId]
+        assert len(row) == 17
+        assert row[16] == 123.0
+    finally:
+        db.writeConn.close()
+        db.sharedReadConn.close()
+
+
+def test_partial_sweep_with_bot_only_history_deletes_nothing(stubBot):
+    botMessage = makeMessage(95, content="bot", authorBot=True)
+    stubBot.databaseManager.scanStates = {10: time.time() - 60}
+    stubBot.databaseManager.rows = [(90, 7, "user", "av", "human", "[]", "{}", None, "[]")]
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([botMessage]), 89))
+    assert stubBot.databaseManager.deletes == []

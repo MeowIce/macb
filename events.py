@@ -12,29 +12,32 @@ import collections
 
 logger = logging.getLogger("MacbLogger")
 
+
 def cleanAttachmentUrl(urlStr):
     if not urlStr:
         return ""
     return urlStr.split("?")[0]
 
-def extractMessageFields(message):
+
+def buildReplyRef(message):
+    if message.reference and message.reference.message_id:
+        return {"messageId": message.reference.message_id, "channelId": message.reference.channel_id}
+    return {}
+
+
+def extractMessageFields(message, updatedAt):
     attachmentsList = [att.url for att in message.attachments]
     contentTypesList = [att.content_type for att in message.attachments]
     stickersList = [st.url for st in message.stickers] if hasattr(message, "stickers") else []
     embedsData = [emb.to_dict() for emb in message.embeds]
-    replyRef = {}
-    if message.reference and message.reference.message_id:
-        replyRef = {"messageId": message.reference.message_id, "channelId": message.reference.channel_id}
     avatarUrl = message.author.display_avatar.url if message.author.display_avatar else ""
-    authorDisplayName = getattr(message.author, "display_name", "")
-    authorGlobalName = getattr(message.author, "global_name", "")
-    parentName = getattr(message.channel, "parent", None).name if hasattr(message.channel, "parent") and message.channel.parent else ""
+    parentName = getattr(getattr(message.channel, "parent", None), "name", "")
     return (
         message.id,
         message.author.id,
         message.author.name,
-        authorDisplayName,
-        authorGlobalName,
+        getattr(message.author, "display_name", ""),
+        getattr(message.author, "global_name", ""),
         avatarUrl,
         message.channel.id,
         message.channel.name,
@@ -43,52 +46,66 @@ def extractMessageFields(message):
         json.dumps(attachmentsList),
         json.dumps(stickersList),
         json.dumps(embedsData),
-        json.dumps(replyRef),
+        json.dumps(buildReplyRef(message)),
         message.type.value if hasattr(message.type, "value") else 0,
         json.dumps(contentTypesList),
-        time.time()
+        updatedAt
     )
 
+
 class BotEvents:
+    EDIT_COALESCE_SECONDS = 2.0
+
     def __init__(self, bot, metricsTracker=None):
         self.bot = bot
         self.metricsTracker = metricsTracker
         self.bulkDeletedIds = set()
         self.bulkDeletedQueue = collections.deque(maxlen=20000)
         self.bulkLock = asyncio.Lock()
-        self.activeLiveEventMessageIds = collections.deque(maxlen=5000)
+        self.activeLiveEventMessageIds = collections.deque(maxlen=20000)
+        self.activeLiveEventIdSet = set()
         self.isInitialized = False
         self.initLock = asyncio.Lock()
         self.startupScanTask = None
+        self.pendingEdits = {}
+        self.editFlushTasks = {}
+        self.bulkCleanupTasks = set()
+
+    def isLiveMessage(self, messageId):
+        return messageId in self.activeLiveEventIdSet
+
+    def markLiveEvent(self, messageId):
+        if messageId in self.activeLiveEventIdSet:
+            return
+        if len(self.activeLiveEventMessageIds) >= self.activeLiveEventMessageIds.maxlen:
+            evicted = self.activeLiveEventMessageIds.popleft()
+            self.activeLiveEventIdSet.discard(evicted)
+        self.activeLiveEventMessageIds.append(messageId)
+        self.activeLiveEventIdSet.add(messageId)
 
     def setupEvents(self):
         @self.bot.event
         async def on_ready():
             if self.bot.bootTime is None:
                 self.bot.bootTime = datetime.now()
-            
+            self.bot.lastReportedPresenceText = None
+
             targetGuild = self.bot.get_guild(config.targetGuildId)
-            dbSuccess = self.bot.databaseManager.initDatabase()
-            
-            dbSizeStr = "0.00 KB"
-            if os.path.exists(config.dbPath):
-                dbSizeBytes = os.path.getsize(config.dbPath)
-                if dbSizeBytes >= 1024 * 1024:
-                    dbSizeStr = f"{dbSizeBytes / (1024 * 1024):.2f} MB"
-                else:
-                    dbSizeStr = f"{dbSizeBytes / 1024:.2f} KB"
-            
+            dbSuccess = await self.bot.databaseManager.initDatabaseLocked()
+
+            dbSizeBytes = os.path.getsize(config.dbPath) if os.path.exists(config.dbPath) else 0
+            dbSizeStr = f"{dbSizeBytes / (1024 * 1024):.2f} MB" if dbSizeBytes >= 1024 * 1024 else f"{dbSizeBytes / 1024:.2f} KB"
+
             monitoredChannels = 0
             totalMembers = 0
-            if targetGuild:
+            if targetGuild and targetGuild.me:
                 monitoredChannels = len([ch for ch in targetGuild.text_channels if ch.permissions_for(targetGuild.me).read_message_history])
                 totalMembers = targetGuild.member_count
-            
+
             print(getLocaleString("botUsername", name=self.bot.user.name))
             print(getLocaleString("botId", id=self.bot.user.id))
-            print(getLocaleString("reportSched", sched=getattr(config, 'reportTaskSched', 'hourly')))
-            statusKey = "yes" if getattr(config, 'alsoSendToLogChannel', True) else "no"
-            print(getLocaleString("sendReportLog", status=getLocaleString(statusKey)))
+            print(getLocaleString("reportSched", sched=config.reportTaskSched))
+            print(getLocaleString("sendReportLog", status=getLocaleString("yes" if config.alsoSendToLogChannel else "no")))
             print()
             print(getLocaleString("dbSuccess") if dbSuccess else getLocaleString("dbFail"))
             print(getLocaleString("dbSize", size=dbSizeStr))
@@ -96,15 +113,13 @@ class BotEvents:
             print(getLocaleString("monitoredChannels", count=monitoredChannels))
             print(getLocaleString("totalMembers", count=totalMembers))
             print()
-            
+
             async with self.initLock:
                 if self.isInitialized:
                     return
-
-                if not dbSuccess:
-                    return
-
-                if not targetGuild:
+                if not dbSuccess or not targetGuild:
+                    if self.bot.initRetryTask is None or self.bot.initRetryTask.done():
+                        self.bot.initRetryTask = asyncio.create_task(self.retryInitialization())
                     return
 
                 self.bot.databaseManager.startWorker(asyncio.get_running_loop())
@@ -130,11 +145,12 @@ class BotEvents:
                 return
             if message.author.bot:
                 return
-            messageData = extractMessageFields(message)
-            assert len(messageData) == 17
+            messageData = extractMessageFields(message, self.bot.databaseManager.nextStamp())
+            for attachment in message.attachments:
+                self.bot.mediaManager.scheduleCache(attachment.url)
             enqueued = await self.bot.databaseManager.enqueueAction("save", messageData)
             if enqueued:
-                self.activeLiveEventMessageIds.append(message.id)
+                self.markLiveEvent(message.id)
                 self.bot.totalCachedMessages += 1
                 self.bot.hourlyNewMessages += 1
                 self.bot.totalNewMessages += 1
@@ -143,13 +159,23 @@ class BotEvents:
         async def on_raw_message_delete(payload):
             if payload.guild_id != config.targetGuildId:
                 return
+            self.markLiveEvent(payload.message_id)
             await asyncio.sleep(0.3)
             async with self.bulkLock:
                 if payload.message_id in self.bulkDeletedIds:
                     return
             dbData = await asyncio.to_thread(self.bot.databaseManager.getMessage, payload.message_id)
-            if not dbData:
+            enqueued = await self.bot.databaseManager.enqueueAction("delete", payload.message_id)
+            if not enqueued:
+                logger.warning(f"Database enqueue failed for delete {payload.message_id}; dropping log dispatch")
+                self.activeLiveEventIdSet.discard(payload.message_id)
                 return
+            if not dbData:
+                logger.warning(f"No cached row for deleted message {payload.message_id}; delete queued without a log card")
+                return
+            self.bot.totalCachedMessages = max(0, self.bot.totalCachedMessages - 1)
+            self.bot.hourlyDeletedMessages += 1
+            self.bot.totalDeletedMessages += 1
             attachmentsList = []
             try:
                 attachmentsList = json.loads(dbData[10])
@@ -160,30 +186,26 @@ class BotEvents:
                 replyRef = json.loads(dbData[13])
             except Exception:
                 pass
-            msgTransformed = {
-                "messageId": dbData[0],
-                "authorId": dbData[1],
-                "authorName": dbData[2],
-                "authorAvatar": dbData[5],
-                "content": dbData[9],
-                "attachments": attachmentsList,
-                "replyReference": replyRef,
-                "isOffline": False,
-                "contentTypes": dbData[15]
-            }
-            enqueued = await self.bot.databaseManager.enqueueAction("delete", payload.message_id)
-            if enqueued:
-                self.activeLiveEventMessageIds.append(payload.message_id)
-                self.bot.totalCachedMessages -= 1
-                self.bot.hourlyDeletedMessages += 1
-                self.bot.totalDeletedMessages += 1
-                await self.bot.logDispatcher.enqueueLogAction({
-                    "logType": "singleDelete",
-                    "channelId": payload.channel_id,
-                    "messageData": msgTransformed
-                })
-            else:
-                logger.warning(f"Database enqueue failed for delete {payload.message_id}; dropping log dispatch")
+            replyContent = None
+            if isinstance(replyRef, dict) and replyRef.get("messageId"):
+                replyRow = await asyncio.to_thread(self.bot.databaseManager.getMessage, replyRef["messageId"])
+                replyContent = replyRow[9] if replyRow else None
+            await self.bot.logDispatcher.enqueueLogAction({
+                "logType": "singleDelete",
+                "channelId": payload.channel_id,
+                "messageData": {
+                    "messageId": dbData[0],
+                    "authorId": dbData[1],
+                    "authorName": dbData[2],
+                    "authorAvatar": dbData[5],
+                    "content": dbData[9],
+                    "attachments": attachmentsList,
+                    "replyReference": replyRef,
+                    "replyContent": replyContent,
+                    "isOffline": False,
+                    "contentTypes": dbData[15]
+                }
+            })
 
         @self.bot.event
         async def on_raw_bulk_message_delete(payload):
@@ -197,97 +219,100 @@ class BotEvents:
                         self.bulkDeletedIds.discard(oldest)
                     self.bulkDeletedQueue.append(mId)
                     self.bulkDeletedIds.add(mId)
-            asyncio.get_running_loop().create_task(self.clearBulkCacheDelayed(messageIds))
+                    self.markLiveEvent(mId)
+            cleanupTask = asyncio.get_running_loop().create_task(self.clearBulkCacheDelayed(messageIds))
+            self.bulkCleanupTasks.add(cleanupTask)
+            cleanupTask.add_done_callback(self.bulkCleanupTasks.discard)
+
             guild = self.bot.get_guild(payload.guild_id)
             reason = getLocaleString("bulkUnknown")
-            if guild and guild.me.guild_permissions.view_audit_log:
+            if guild and guild.me and guild.me.guild_permissions.view_audit_log:
                 try:
                     await asyncio.sleep(0.5)
                     async for entry in guild.audit_logs(action=discord.AuditLogAction.message_bulk_delete, limit=3):
-                        if entry.extra.channel.id == payload.channel_id and (datetime.now(timezone.utc) - entry.created_at).total_seconds() < 12:
+                        extra = entry.extra
+                        entryCount = getattr(extra, "count", None)
+                        if entryCount in (None, len(messageIds)) and (datetime.now(timezone.utc) - entry.created_at).total_seconds() < 12:
                             reason = getLocaleString("purgeReason", name=entry.user.name, id=entry.user.id)
                             break
                 except Exception as auditEx:
                     logger.error(f"Audit log fetch failed: {str(auditEx)}")
             dbRecords = await asyncio.to_thread(self.bot.databaseManager.getMessagesBulk, messageIds)
-            if not dbRecords:
-                return
             enqueued = await self.bot.databaseManager.enqueueAction("bulkDelete", messageIds)
-            if enqueued:
-                for mId in messageIds:
-                    self.activeLiveEventMessageIds.append(mId)
-                self.bot.totalCachedMessages -= len(dbRecords)
+            if not enqueued:
+                logger.warning(f"Database enqueue failed for bulk delete ({len(messageIds)} msgs); dropping log dispatch")
+                return
+            if dbRecords:
+                self.bot.totalCachedMessages = max(0, self.bot.totalCachedMessages - len(dbRecords))
                 self.bot.hourlyDeletedMessages += len(dbRecords)
                 self.bot.totalDeletedMessages += len(dbRecords)
             validMessages = []
             for mId in messageIds:
-                if mId in dbRecords:
-                    dbData = dbRecords[mId]
+                dbData = dbRecords.get(mId)
+                if not dbData:
+                    continue
+                try:
+                    attachmentsList = json.loads(dbData[10])
+                except Exception:
                     attachmentsList = []
-                    try:
-                        attachmentsList = json.loads(dbData[10])
-                    except Exception:
-                        pass
+                try:
+                    replyRef = json.loads(dbData[13])
+                except Exception:
                     replyRef = {}
-                    try:
-                        replyRef = json.loads(dbData[13])
-                    except Exception:
-                        pass
-                    validMessages.append({
-                        "messageId": dbData[0],
-                        "authorId": dbData[1],
-                        "authorName": dbData[2],
-                        "authorAvatar": dbData[5],
-                        "content": dbData[9],
-                        "attachments": attachmentsList,
-                        "replyReference": replyRef,
-                        "contentTypes": dbData[15]
-                    })
-            if validMessages and enqueued:
+                validMessages.append({
+                    "messageId": dbData[0],
+                    "authorId": dbData[1],
+                    "authorName": dbData[2],
+                    "authorAvatar": dbData[5],
+                    "content": dbData[9],
+                    "attachments": attachmentsList,
+                    "replyReference": replyRef,
+                    "contentTypes": dbData[15]
+                })
+            if validMessages:
                 await self.bot.logDispatcher.enqueueLogAction({
                     "logType": "bulkDeleteEvent",
                     "channelId": payload.channel_id,
                     "messagesList": validMessages,
                     "reason": reason
                 })
-            elif not enqueued:
-                logger.warning(f"Database enqueue failed for bulk delete ({len(messageIds)} msgs); dropping log dispatch")
 
         @self.bot.event
         async def on_raw_message_edit(payload):
             if payload.guild_id != config.targetGuildId:
                 return
+            dbData = await asyncio.to_thread(self.bot.databaseManager.getMessage, payload.message_id)
+            if not dbData:
+                return
+            self.markLiveEvent(payload.message_id)
+
+            message = None
             channel = self.bot.get_channel(payload.channel_id)
             if not channel:
                 try:
                     channel = await self.bot.fetch_channel(payload.channel_id)
                 except Exception:
                     channel = None
-            message = None
             if channel and hasattr(channel, "fetch_message"):
                 try:
                     message = await channel.fetch_message(payload.message_id)
                 except Exception:
                     message = None
 
-            dbData = await asyncio.to_thread(self.bot.databaseManager.getMessage, payload.message_id)
-            if not dbData:
-                return
-
             if message is not None:
-                newFieldsTuple = extractMessageFields(message)
-                newContent = newFieldsTuple[9]
+                newFieldsTuple = extractMessageFields(message, self.bot.databaseManager.nextStamp())
+                newContent = newFieldsTuple[9] or ""
                 newAttJson = newFieldsTuple[10]
                 newStickersJson = newFieldsTuple[11]
                 newEmbedsJson = newFieldsTuple[12]
                 newReplyJson = newFieldsTuple[13]
                 newTypesJson = newFieldsTuple[15]
-
                 oldAttJson = dbData[10] or "[]"
                 oldTypesJson = dbData[15] or "[]"
                 oldReplyJson = dbData[13] or "{}"
+                oldStickersJson = dbData[11] or "[]"
+                oldEmbedsJson = dbData[12] or "[]"
                 oldContent = dbData[9] or ""
-
                 try:
                     cleanOldAtts = [cleanAttachmentUrl(u) for u in json.loads(oldAttJson)]
                 except Exception:
@@ -296,16 +321,21 @@ class BotEvents:
                     cleanNewAtts = [cleanAttachmentUrl(u) for u in json.loads(newAttJson)]
                 except Exception:
                     cleanNewAtts = []
-
-                isContentChanged = (oldContent != newContent)
-                isAttChanged = (cleanOldAtts != cleanNewAtts)
-                isTypesChanged = (oldTypesJson != newTypesJson)
-                isReplyChanged = (oldReplyJson != newReplyJson)
-
-                if not (isContentChanged or isAttChanged or isTypesChanged or isReplyChanged):
+                changedFields = []
+                if oldContent != newContent:
+                    changedFields.append("content")
+                if cleanOldAtts != cleanNewAtts:
+                    changedFields.append("attachments")
+                if oldTypesJson != newTypesJson:
+                    changedFields.append("contentTypes")
+                if oldReplyJson != newReplyJson:
+                    changedFields.append("reply")
+                if oldStickersJson != newStickersJson:
+                    changedFields.append("stickers")
+                if oldEmbedsJson != newEmbedsJson:
+                    changedFields.append("embeds")
+                if not changedFields:
                     return
-
-                nowTime = time.time()
                 updatePayload = {
                     "content": newContent,
                     "attachments": newAttJson,
@@ -313,49 +343,57 @@ class BotEvents:
                     "embeds": newEmbedsJson,
                     "replyReference": newReplyJson,
                     "contentTypes": newTypesJson,
-                    "updatedAt": nowTime
+                    "updatedAt": newFieldsTuple[16]
                 }
                 enqueued = await self.bot.databaseManager.enqueueAction("updateFields", (payload.message_id, updatePayload))
-                if enqueued:
-                    self.activeLiveEventMessageIds.append(payload.message_id)
-                    self.bot.hourlyEditedMessages += 1
-                    self.bot.totalEditedMessages += 1
-                    await self.bot.logDispatcher.enqueueLogAction({
-                        "logType": "singleEdit",
-                        "messageId": payload.message_id,
-                        "authorId": dbData[1],
-                        "authorName": dbData[2],
-                        "authorAvatar": dbData[5],
-                        "channelId": dbData[6],
-                        "oldContent": oldContent,
-                        "newContent": newContent,
-                        "contentTypes": newTypesJson
-                    })
-            elif "content" in payload.data:
-                newContent = payload.data["content"]
-                if dbData[9] == newContent:
+                if not enqueued:
                     return
-                nowTime = time.time()
-                enqueued = await self.bot.databaseManager.enqueueAction("updateFields", (payload.message_id, {"content": newContent, "updatedAt": nowTime}))
-                if enqueued:
-                    self.activeLiveEventMessageIds.append(payload.message_id)
-                    self.bot.hourlyEditedMessages += 1
-                    self.bot.totalEditedMessages += 1
-                    await self.bot.logDispatcher.enqueueLogAction({
-                        "logType": "singleEdit",
-                        "messageId": payload.message_id,
-                        "authorId": dbData[1],
-                        "authorName": dbData[2],
-                        "authorAvatar": dbData[5],
-                        "channelId": dbData[6],
-                        "oldContent": dbData[9] or "",
-                        "newContent": newContent,
-                        "contentTypes": dbData[15]
-                    })
+                self.bot.hourlyEditedMessages += 1
+                self.bot.totalEditedMessages += 1
+                await self.queueEditLog({
+                    "logType": "singleEdit",
+                    "messageId": payload.message_id,
+                    "authorId": dbData[1],
+                    "authorName": dbData[2],
+                    "authorAvatar": dbData[5],
+                    "channelId": dbData[6],
+                    "oldContent": self.pendingEdits.get(payload.message_id, oldContent),
+                    "newContent": newContent,
+                    "contentTypes": newTypesJson,
+                    "changedFields": changedFields
+                })
+            elif "content" in payload.data:
+                newContent = payload.data["content"] or ""
+                oldContent = self.pendingEdits.get(payload.message_id, dbData[9] or "")
+                if oldContent == newContent:
+                    return
+                enqueued = await self.bot.databaseManager.enqueueAction(
+                    "updateFields",
+                    (payload.message_id, {"content": newContent, "updatedAt": self.bot.databaseManager.nextStamp()})
+                )
+                if not enqueued:
+                    return
+                self.bot.hourlyEditedMessages += 1
+                self.bot.totalEditedMessages += 1
+                await self.queueEditLog({
+                    "logType": "singleEdit",
+                    "messageId": payload.message_id,
+                    "authorId": dbData[1],
+                    "authorName": dbData[2],
+                    "authorAvatar": dbData[5],
+                    "channelId": dbData[6],
+                    "oldContent": oldContent,
+                    "newContent": newContent,
+                    "contentTypes": dbData[15],
+                    "changedFields": ["content"]
+                })
 
         @self.bot.tree.command(name="getstats", description=getLocaleString("statsDescription"), guild=discord.Object(id=config.targetGuildId))
         async def getStatsCommand(interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=False)
+            if not interaction.user.guild_permissions.manage_guild:
+                await interaction.response.send_message(getLocaleString("reportPermissionDenied"), ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
             bootTime = self.bot.bootTime or datetime.now()
             uptimeDelta = datetime.now() - bootTime
             days = uptimeDelta.days
@@ -364,22 +402,15 @@ class BotEvents:
             uptimeText = getLocaleString("uptimeStr", d=days, h=hours, m=minutes, s=seconds)
             dbConnectedStatus = getLocaleString("dbSuccess") if self.bot.databaseManager.isReady else getLocaleString("dbFail")
             dbSizeBytes = os.path.getsize(config.dbPath) if os.path.exists(config.dbPath) else 0
-            if dbSizeBytes >= 1024 * 1024:
-                dbSizeText = f"{dbSizeBytes / (1024 * 1024):.2f} MB"
-            else:
-                dbSizeText = f"{dbSizeBytes / 1024:.2f} KB"
-                
+            dbSizeText = f"{dbSizeBytes / (1024 * 1024):.2f} MB" if dbSizeBytes >= 1024 * 1024 else f"{dbSizeBytes / 1024:.2f} KB"
             loadedMessagesCount = await asyncio.to_thread(self.bot.databaseManager.getTotalMessageCount)
-            
             totalScanTimeRaw = getattr(self.bot, "totalScanTimeStr", "")
             totalScanTimeStr = getLocaleString("secondsSuffix", value=totalScanTimeRaw) if totalScanTimeRaw else getLocaleString("empty")
-            oldestDateStr = getLocaleString("empty")
-            if self.bot.globalOldestDate:
-                oldestDateStr = self.bot.globalOldestDate.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+            oldestDateStr = self.bot.globalOldestDate.astimezone().strftime("%d/%m/%Y %H:%M:%S") if self.bot.globalOldestDate else getLocaleString("empty")
             targetGuild = interaction.guild
             monitoredChannelsCount = 0
             totalMembersCount = 0
-            if targetGuild:
+            if targetGuild and targetGuild.me:
                 monitoredChannelsCount = len([ch for ch in targetGuild.text_channels if ch.permissions_for(targetGuild.me).read_message_history])
                 totalMembersCount = targetGuild.member_count
             ramUsageMb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
@@ -392,8 +423,7 @@ class BotEvents:
             heartbeatAges = [nowPerf - lastBeat for lastBeat in self.bot.watchdog.lastHeartbeats.values()]
             watchdogHealthy = all(age <= 60 for age in heartbeatAges) if heartbeatAges else True
             watchdogStatus = getLocaleString("healthyStatus") if watchdogHealthy else getLocaleString("warningStatus")
-            schedType = getattr(config, "reportTaskSched", "hourly")
-            scheduleText = getLocaleString("reportScheduleHourlyValue") if schedType == "hourly" else getLocaleString("reportScheduleDailyValue")
+            scheduleText = getLocaleString("reportScheduleHourlyValue") if config.reportTaskSched == "hourly" else getLocaleString("reportScheduleDailyValue")
             statsView = discord.ui.LayoutView(timeout=None)
             statsContainer = discord.ui.Container()
             statsContent = (
@@ -434,7 +464,10 @@ class BotEvents:
 
         @self.bot.tree.command(name="gethealth", description=getLocaleString("healthDescription"), guild=discord.Object(id=config.targetGuildId))
         async def getHealthCommand(interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=False)
+            if not interaction.user.guild_permissions.manage_guild:
+                await interaction.response.send_message(getLocaleString("reportPermissionDenied"), ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
             nowPerf = time.perf_counter()
 
             def taskState(task):
@@ -458,13 +491,15 @@ class BotEvents:
                 heartbeatLines.append(f"• **{taskName}:** {status} ({getLocaleString('heartbeatAgeSuffix', value=age)})")
 
             logWorkerStates = [taskState(task) for task in self.bot.logDispatcher.workerTasks]
+            scanState = getLocaleString("scanInProgressValue", completed=self.bot.startupScanner.channelsCompleted, total=self.bot.startupScanner.totalChannels) if self.bot.isScanning else getLocaleString("scanIdleValue")
             taskLines = [
                 f"• **{getLocaleString('watchdogField')}:** {taskState(self.bot.watchdog.watchdogTask)}",
                 f"• **{getLocaleString('metricsTaskField')}:** {taskState(self.bot.metricsTask)}",
                 f"• **{getLocaleString('periodicReportTaskField')}:** {taskState(self.bot.periodicTask)}",
                 f"• **{getLocaleString('databaseWorkerField')}:** {taskState(self.bot.databaseManager.workerTask)}",
                 f"• **{getLocaleString('mediaCacheTaskField')}:** {taskState(self.bot.mediaManager.cacheTask)}",
-                f"• **{getLocaleString('logWorkersField')}:** {', '.join(logWorkerStates) if logWorkerStates else getLocaleString('taskMissing')}"
+                f"• **{getLocaleString('logWorkersField')}:** {', '.join(logWorkerStates) if logWorkerStates else getLocaleString('taskMissing')}",
+                f"• **{getLocaleString('scanStateField')}:** {scanState}"
             ]
 
             healthView = discord.ui.LayoutView(timeout=None)
@@ -494,14 +529,12 @@ class BotEvents:
             if not interaction.user.guild_permissions.manage_guild:
                 await interaction.response.send_message(getLocaleString("reportPermissionDenied"), ephemeral=True)
                 return
-
             await interaction.response.defer(ephemeral=True)
             try:
                 reportSent = await self.bot.generateAndSendReport(True)
             except Exception as reportError:
                 logger.error(f"Manual report command failed: {str(reportError)}", exc_info=True)
                 reportSent = False
-
             if reportSent:
                 await interaction.followup.send(getLocaleString("reportSent", channelId=config.logChannelId), ephemeral=True)
             else:
@@ -515,13 +548,68 @@ class BotEvents:
             await interaction.response.defer(ephemeral=True)
             try:
                 count = await self.bot.logDispatcher.replayDeadLetters(limit=25)
-                if count > 0:
-                    await interaction.followup.send(getLocaleString("replaySuccess", count=count), ephemeral=True)
-                else:
-                    await interaction.followup.send(getLocaleString("replayEmpty"), ephemeral=True)
+                message = getLocaleString("replaySuccess", count=count) if count > 0 else getLocaleString("replayEmpty")
+                await interaction.followup.send(message, ephemeral=True)
             except Exception as replayError:
                 logger.error(f"Replay command failed: {str(replayError)}", exc_info=True)
-                await interaction.followup.send(f"Replay error: {str(replayError)}", ephemeral=True)
+                await interaction.followup.send(getLocaleString("reportFailed"), ephemeral=True)
+
+    async def queueEditLog(self, payload):
+        messageId = payload["messageId"]
+        self.pendingEdits[messageId] = payload["newContent"]
+        pending = self.editFlushTasks.get(messageId)
+        if pending:
+            pending["payload"] = payload
+            return
+        holder = {"payload": payload}
+        self.editFlushTasks[messageId] = holder
+
+        async def flush():
+            try:
+                await asyncio.sleep(self.EDIT_COALESCE_SECONDS)
+                while True:
+                    current = holder["payload"]
+                    holder["payload"] = None
+                    if current is None:
+                        break
+                    await self.bot.logDispatcher.enqueueLogAction(current)
+                    if holder["payload"] is None:
+                        break
+            finally:
+                self.editFlushTasks.pop(messageId, None)
+                self.pendingEdits.pop(messageId, None)
+        holder["task"] = asyncio.create_task(flush())
+
+    async def flushPendingEdits(self, timeout=5.0):
+        tasks = [holder.get("task") for holder in self.editFlushTasks.values() if holder.get("task")]
+        if not tasks:
+            return
+        await asyncio.wait(tasks, timeout=timeout)
+
+    async def retryInitialization(self):
+        while not self.isInitialized:
+            await asyncio.sleep(60)
+            if self.isInitialized:
+                return
+            targetGuild = self.bot.get_guild(config.targetGuildId)
+            if not targetGuild:
+                continue
+            if await self.bot.databaseManager.initDatabaseLocked():
+                async with self.initLock:
+                    if self.isInitialized:
+                        return
+                    self.bot.databaseManager.startWorker(asyncio.get_running_loop())
+                    self.bot.mediaManager.initialize()
+                    if not self.bot.mediaManager.cacheTask:
+                        self.bot.mediaManager.cacheTask = asyncio.get_running_loop().create_task(self.bot.mediaManager.cleanCacheTask())
+                    try:
+                        await self.bot.tree.sync(guild=discord.Object(id=config.targetGuildId))
+                    except Exception as syncError:
+                        logger.error(f"Slash sync error during retry init: {str(syncError)}")
+                    self.bot.logDispatcher.startWorkers(asyncio.get_running_loop())
+                    self.startupScanTask = asyncio.create_task(self.bot.startupScanner.executeScan(targetGuild))
+                    self.isInitialized = True
+                await self.bot.updateBotPresence(isSyncing=True)
 
     async def clearBulkCacheDelayed(self, messageIds):
         await asyncio.sleep(12)
