@@ -19,6 +19,8 @@ logger = logging.getLogger("MacbLogger")
 EDIT_COMPARE_CHUNK = 250
 FULL_SWEEP_INTERVAL_SECONDS = 24 * 3600
 RECENT_WINDOW_LIMIT = 100
+HISTORY_PAGE_SIZE = 200
+MAX_MESSAGES_PER_CHANNEL_SCAN = config.maxMessagesPerChannelScan
 MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
@@ -73,7 +75,11 @@ class StartupScanner:
         self.channelsCompleted = 0
 
     async def collectChannels(self, guild):
-        channels = [ch for ch in guild.text_channels if ch.permissions_for(guild.me).read_message_history]
+        skipIds = {config.logChannelId}
+        channels = [
+            ch for ch in guild.text_channels
+            if ch.id not in skipIds and ch.permissions_for(guild.me).read_message_history
+        ]
         for forum in getattr(guild, "forums", []):
             try:
                 if forum.permissions_for(guild.me).read_message_history:
@@ -137,6 +143,9 @@ class StartupScanner:
         self.bot.totalCachedMessages = 0
         self.bot.currentBootScanned = 0
         self.totalChannels = len(textChannels)
+        threadCount = sum(1 for ch in textChannels if isinstance(ch, discord.Thread))
+        if threadCount:
+            logger.info(f"Startup scan targets {self.totalChannels} units ({threadCount} threads, {self.totalChannels - threadCount} channels)")
         self.channelsCompleted = 0
 
         channelQueue = asyncio.Queue()
@@ -218,21 +227,38 @@ class StartupScanner:
             if getattr(channel, "archived", False) and not hasattr(channel, "history"):
                 return
             scanStates = await asyncio.to_thread(self.bot.databaseManager.getChannelScanStates)
-            lastSweep = scanStates.get(channel.id, 0.0)
-            doFullSweep = (time.time() - lastSweep) >= FULL_SWEEP_INTERVAL_SECONDS
+            lastSweep, resumeBeforeId = scanStates.get(channel.id, (0.0, 0))
+            # a channel with no cached row yet has never been scanned: read its full history once,
+            # then only the delta. The 24h sweep is what re-checks old rows for edits/deletes.
+            neverScanned = maxLocalId is None
+            doFullSweep = neverScanned or (time.time() - lastSweep) >= FULL_SWEEP_INTERVAL_SECONDS
             scanStartedAt = time.time()
+            truncated = False
+            resumeCursor = resumeBeforeId if doFullSweep and resumeBeforeId else 0
             fetchedIds = set()
             saveBatch = []
             compareBatch = []
             offlineEdits = []
 
-            if doFullSweep:
+            if doFullSweep and resumeCursor:
+                historySource = channel.history(limit=None, oldest_first=False, before=discord.Object(id=resumeCursor))
+            elif doFullSweep:
                 historySource = channel.history(limit=None, oldest_first=False)
             else:
                 historySource = channel.history(limit=RECENT_WINDOW_LIMIT, oldest_first=False)
+            scannedThisChannel = 0
             async for msg in historySource:
                 if msg.author.bot:
                     continue
+                scannedThisChannel += 1
+                if scannedThisChannel > MAX_MESSAGES_PER_CHANNEL_SCAN:
+                    truncated = True
+                    resumeCursor = msg.id
+                    logger.warning(
+                        f"Channel {channel.id} reached {MAX_MESSAGES_PER_CHANNEL_SCAN} messages this pass; "
+                        "continuing from here on the next boot"
+                    )
+                    break
                 if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                     self.bot.globalOldestDate = msg.created_at
                 fetchedIds.add(msg.id)
@@ -246,8 +272,6 @@ class StartupScanner:
                         compareBatch.clear()
                     continue
                 saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
-                for attachmentUrl, _ in collectAttachments(msg):
-                    self.bot.mediaManager.scheduleCache(attachmentUrl)
                 if len(saveBatch) >= config.scanChunkSize:
                     await self.flushBatch(channel, saveBatch)
 
@@ -262,8 +286,6 @@ class StartupScanner:
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                         self.bot.globalOldestDate = msg.created_at
                     saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
-                    for attachmentUrl, _ in collectAttachments(msg):
-                        self.bot.mediaManager.scheduleCache(attachmentUrl)
                     if len(saveBatch) >= config.scanChunkSize:
                         await self.flushBatch(channel, saveBatch)
 
@@ -276,7 +298,10 @@ class StartupScanner:
                 self.bot.totalEditedMessages += len(offlineEdits)
 
             if doFullSweep:
-                await self.bot.databaseManager.saveChannelScanStates([(channel.id, time.time())])
+                nextSweepAt = lastSweep if truncated else time.time()
+                await self.bot.databaseManager.saveChannelScanStates(
+                    [(channel.id, nextSweepAt, resumeCursor if truncated else 0)]
+                )
             if maxLocalId is None:
                 return
 
@@ -352,8 +377,6 @@ class StartupScanner:
                     "updatedAt": self.bot.databaseManager.nextStamp()
                 })
             )
-            for attachmentUrl, _ in collectedAttachments:
-                self.bot.mediaManager.scheduleCache(attachmentUrl)
             await self.bot.logDispatcher.enqueueLogAction({
                 "logType": "offlineEdit",
                 "channelId": msg.channel.id,

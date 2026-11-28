@@ -24,7 +24,6 @@ class DatabaseManager:
         self.bot = bot
         self.metricsTracker = metricsTracker
         self.writeConn = None
-        self.sharedReadConn = None
         self.dbQueue = asyncio.Queue(maxsize=config.maxDbQueueSize)
         self.retryQueue = asyncio.Queue(maxsize=config.maxDbQueueSize)
         self.writeLock = asyncio.Lock()
@@ -44,9 +43,6 @@ class DatabaseManager:
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
-
-    def getSharedReadCursor(self):
-        return self.sharedReadConn.cursor()
 
     def _isConnectionHealthy(self, conn):
         if not conn:
@@ -73,19 +69,6 @@ class DatabaseManager:
                 self.writeConn.execute("PRAGMA cache_size=-64000;")
                 self.writeConn.execute("PRAGMA temp_store=MEMORY;")
 
-            if not self._isConnectionHealthy(self.sharedReadConn):
-                if self.sharedReadConn:
-                    try:
-                        self.sharedReadConn.close()
-                    except Exception:
-                        pass
-                self.sharedReadConn = sqlite3.connect(config.dbPath, isolation_level=None, check_same_thread=False)
-                self.sharedReadConn.execute("PRAGMA journal_mode=WAL;")
-                self.sharedReadConn.execute("PRAGMA busy_timeout=5000;")
-                self.sharedReadConn.execute("PRAGMA synchronous=NORMAL;")
-                self.sharedReadConn.execute("PRAGMA mmap_size=268435456;")
-                self.sharedReadConn.execute("PRAGMA cache_size=-16000;")
-                self.sharedReadConn.execute("PRAGMA temp_store=MEMORY;")
 
             cursor = self.writeConn.cursor()
             cursor.execute("""
@@ -139,10 +122,15 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE logDeadLetters ADD COLUMN claimedAt REAL DEFAULT 0.0")
             except sqlite3.OperationalError:
                 pass
+            try:
+                cursor.execute("ALTER TABLE channelScanState ADD COLUMN resumeBeforeId INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS channelScanState (
                     channelId INTEGER PRIMARY KEY,
-                    lastFullSweepAt REAL DEFAULT 0.0
+                    lastFullSweepAt REAL DEFAULT 0.0,
+                    resumeBeforeId INTEGER DEFAULT 0
                 )
             """)
             self.writeConn.commit()
@@ -531,8 +519,10 @@ class DatabaseManager:
                         self.dbQueue.task_done()
 
     def getStartupMetadata(self):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             cursor.execute("SELECT MIN(messageId) FROM cachedMessages")
             oldestRow = cursor.fetchone()
             oldestId = oldestRow[0] if oldestRow else None
@@ -543,10 +533,15 @@ class DatabaseManager:
         except Exception as ex:
             logger.error(f"Error fetching startup metadata combo: {str(ex)}")
             return None, None
+        finally:
+            if conn:
+                conn.close()
 
     def getChannelRowsAfter(self, channelId, afterId, limit=500):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             cursor.execute(
                 "SELECT m.messageId, m.authorId, m.authorName, m.authorAvatar, m.content, m.attachments, m.replyReference, "
                 "r.content, m.contentTypes "
@@ -561,15 +556,20 @@ class DatabaseManager:
         except Exception as ex:
             logger.error(f"Error reading cached rows after {afterId} for channel {channelId}: {str(ex)}")
             return None
+        finally:
+            if conn:
+                conn.close()
 
     def getMessagesFromId(self, channelId, minId, limit=500):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
-            query = (
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
+            cursor.execute(
                 "SELECT authorId, authorName, authorAvatar, content, attachments, replyReference, contentTypes, messageId, updatedAt "
-                "FROM cachedMessages WHERE channelId = ? AND messageId >= ? ORDER BY messageId ASC LIMIT ?"
+                "FROM cachedMessages WHERE channelId = ? AND messageId >= ? ORDER BY messageId ASC LIMIT ?",
+                (channelId, minId, limit)
             )
-            cursor.execute(query, (channelId, minId, limit))
             rows = cursor.fetchall()
             cursor.close()
             cacheMap = {}
@@ -580,10 +580,15 @@ class DatabaseManager:
         except Exception as ex:
             logger.error(f"Error reading messages from ID {minId} for channel {channelId}: {str(ex)}")
             return None
+        finally:
+            if conn:
+                conn.close()
 
     def getMessage(self, messageId):
+        conn = None
         try:
-            cursor = self.getSharedReadCursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             cursor.execute("SELECT messageId, authorId, authorName, authorDisplayName, authorGlobalName, authorAvatar, channelId, channelName, parentChannelName, content, attachments, stickers, embeds, replyReference, messageType, contentTypes FROM cachedMessages WHERE messageId = ?", (messageId,))
             dataRow = cursor.fetchone()
             cursor.close()
@@ -591,12 +596,17 @@ class DatabaseManager:
         except Exception as executionException:
             logger.error(f"Error reading message {messageId}: {str(executionException)}")
             return None
+        finally:
+            if conn:
+                conn.close()
 
     def getMessagesBulk(self, messageIds):
         if not messageIds:
             return {}
+        conn = None
         try:
-            cursor = self.getSharedReadCursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             result = {}
             chunkSize = 900
             idList = list(messageIds)
@@ -612,10 +622,15 @@ class DatabaseManager:
         except Exception as executionException:
             logger.error(f"Error bulk reading messages: {str(executionException)}")
             return {}
+        finally:
+            if conn:
+                conn.close()
 
     def getTotalMessageCount(self):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM cachedMessages")
             row = cursor.fetchone()
             cursor.close()
@@ -623,23 +638,32 @@ class DatabaseManager:
         except Exception as ex:
             logger.error(f"Error counting total messages: {str(ex)}")
             return 0
+        finally:
+            if conn:
+                conn.close()
 
     def getChannelScanStates(self):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
-            cursor.execute("SELECT channelId, lastFullSweepAt FROM channelScanState")
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT channelId, lastFullSweepAt, COALESCE(resumeBeforeId, 0) FROM channelScanState")
             rows = cursor.fetchall()
             cursor.close()
-            return {row[0]: row[1] for row in rows}
+            return {row[0]: (row[1], row[2]) for row in rows}
         except Exception as ex:
             logger.error(f"Error reading channel scan state: {str(ex)}")
             return {}
+        finally:
+            if conn:
+                conn.close()
 
     def _writeChannelScanStates(self, entries):
         cursor = self.writeConn.cursor()
         cursor.executemany(
-            "INSERT INTO channelScanState (channelId, lastFullSweepAt) VALUES (?, ?) "
-            "ON CONFLICT(channelId) DO UPDATE SET lastFullSweepAt = excluded.lastFullSweepAt",
+            "INSERT INTO channelScanState (channelId, lastFullSweepAt, resumeBeforeId) VALUES (?, ?, ?) "
+            "ON CONFLICT(channelId) DO UPDATE SET lastFullSweepAt = excluded.lastFullSweepAt, "
+            "resumeBeforeId = excluded.resumeBeforeId",
             entries
         )
         self.writeConn.commit()
@@ -655,8 +679,10 @@ class DatabaseManager:
             logger.error(f"Error saving channel scan state: {str(ex)}")
 
     def getOldestMessageDate(self):
+        conn = None
         try:
-            cursor = self.sharedReadConn.cursor()
+            conn = self.getReadConnection()
+            cursor = conn.cursor()
             cursor.execute("SELECT MIN(messageId) FROM cachedMessages")
             row = cursor.fetchone()
             cursor.close()
@@ -664,6 +690,9 @@ class DatabaseManager:
         except Exception as ex:
             logger.error(f"Error reading oldest message id: {str(ex)}")
             return None
+        finally:
+            if conn:
+                conn.close()
 
     async def flushAndClose(self):
         workerAlive = self.workerTask is not None and not self.workerTask.done()
@@ -695,7 +724,5 @@ class DatabaseManager:
             except (asyncio.CancelledError, Exception):
                 pass
         self.isReady = False
-        if self.sharedReadConn:
-            self.sharedReadConn.close()
         if self.writeConn:
             self.writeConn.close()

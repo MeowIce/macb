@@ -235,12 +235,16 @@ def test_media_cache_roundtrip_and_eviction(tmp_path, monkeypatch):
     assert manager.readCachedBytes("https://cdn/x.png") is None
 
 
-def test_scan_and_receive_schedule_media_cache():
+def test_receive_path_schedules_media_cache():
     import inspect
     eventsSource = inspect.getsource(__import__("events").BotEvents.setupEvents)
     assert "scheduleCache" in eventsSource
+
+
+def test_scan_does_not_download_media():
+    import inspect
     scannerSource = inspect.getsource(__import__("scanner").StartupScanner.scanChannelAdaptive)
-    assert "scheduleCache" in scannerSource
+    assert "scheduleCache" not in scannerSource
 
 
 def test_signal_callback_accepts_zero_and_two_args():

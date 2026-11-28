@@ -21,8 +21,6 @@ def manager(fakeBot, tempDb, monkeypatch):
     mgr = databaseModule.DatabaseManager(fakeBot)
     assert mgr.initDatabase() is True
     yield mgr
-    if mgr.sharedReadConn:
-        mgr.sharedReadConn.close()
     if mgr.writeConn:
         mgr.writeConn.close()
 
@@ -115,13 +113,17 @@ def test_get_channel_rows_after_pages_and_joins_reply(manager):
     assert [row[0] for row in manager.getChannelRowsAfter(10, 10, 500)] == [11]
 
 
-def test_get_channel_rows_returns_none_on_error(manager):
-    manager.sharedReadConn.close()
+def test_get_channel_rows_returns_none_on_error(manager, monkeypatch):
+    def boom():
+        raise RuntimeError("connection unavailable")
+    monkeypatch.setattr(manager, "getReadConnection", boom)
     assert manager.getChannelRowsAfter(10, 0, 10) is None
 
 
-def test_get_startup_metadata_reports_error_as_none(manager):
-    manager.sharedReadConn.close()
+def test_get_startup_metadata_reports_error_as_none(manager, monkeypatch):
+    def boom():
+        raise RuntimeError("connection unavailable")
+    monkeypatch.setattr(manager, "getReadConnection", boom)
     oldest, mapping = manager.getStartupMetadata()
     assert oldest is None and mapping is None
 
@@ -305,7 +307,6 @@ def test_init_survives_legacy_text_stamp(tempDb):
     )
     first.writeConn.commit()
     first.writeConn.close()
-    first.sharedReadConn.close()
 
     second = databaseModule.DatabaseManager(_Bot())
     try:
@@ -313,7 +314,6 @@ def test_init_survives_legacy_text_stamp(tempDb):
         assert second.nextStamp() > 0
     finally:
         second.writeConn.close()
-        second.sharedReadConn.close()
 
 
 def test_spool_is_archived_only_after_all_entries_queue(manager, tmp_path, monkeypatch):

@@ -85,10 +85,16 @@ class StubDb:
         return None, {}
 
     def getChannelScanStates(self):
-        return self.__dict__.setdefault("scanStates", {})
+        raw = self.__dict__.setdefault("scanStates", {})
+        normalized = {}
+        for key, value in raw.items():
+            normalized[key] = value if isinstance(value, tuple) else (value, 0)
+        return normalized
 
     async def saveChannelScanStates(self, entries):
-        self.__dict__.setdefault("scanStates", {}).update(dict(entries))
+        store = self.__dict__.setdefault("scanStates", {})
+        for entry in entries:
+            store[entry[0]] = (entry[1], entry[2] if len(entry) > 2 else 0)
 
     def getOldestMessageDate(self):
         return None
@@ -307,7 +313,7 @@ def test_full_sweep_runs_when_state_is_stale(stubBot):
     stubBot.databaseManager.rows = [(5, 7, "user", "av", "gone", "[]", "{}", None, "[]")]
     asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), 59))
     assert stubBot.databaseManager.deletes == [5]
-    assert stubBot.databaseManager.scanStates[10] > time.time() - 60
+    assert stubBot.databaseManager.scanStates[10][0] > time.time() - 60
 
 
 def test_live_message_posted_mid_scan_is_not_deleted(stubBot):
@@ -362,7 +368,6 @@ def test_bulk_rows_include_updated_at_column(tempDb, monkeypatch):
         assert row[16] == 123.0
     finally:
         db.writeConn.close()
-        db.sharedReadConn.close()
 
 
 def test_partial_sweep_with_bot_only_history_deletes_nothing(stubBot):
@@ -377,7 +382,7 @@ def test_partial_sweep_does_not_refresh_full_sweep_state(stubBot):
     stubBot.databaseManager.scanStates = {10: time.time() - (25 * 3600)}
     stubBot.databaseManager.rows = []
     asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([makeMessage(100)]), 99))
-    assert stubBot.databaseManager.scanStates[10] > time.time() - 60
+    assert stubBot.databaseManager.scanStates[10][0] > time.time() - 60
 
 
 def test_repeated_partial_boots_still_trigger_full_sweep(stubBot):
@@ -385,7 +390,7 @@ def test_repeated_partial_boots_still_trigger_full_sweep(stubBot):
     stubBot.databaseManager.scanStates = {10: stale}
     asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([makeMessage(101)]), 100))
     fresh = stubBot.databaseManager.scanStates[10]
-    assert fresh > stale + 3600
+    assert fresh[0] > stale + 3600
 
 
 def test_offline_edit_log_enqueued_before_channel_finishes(stubBot):
@@ -463,3 +468,52 @@ def test_compare_and_write_use_the_same_attachment_source():
     assert "currentTypes = [contentType for _, contentType in currentAttachments]" in compareSource
     assert "contentTypes\": json.dumps([contentType for _, contentType in collectedAttachments])" in writeSource
     assert "att.url for att in msg.attachments" not in writeSource
+
+
+def test_log_channel_is_excluded_from_scan(stubBot):
+    import config as configModule
+    channel = buildChannel([])
+    channel.id = configModule.logChannelId
+    other = buildChannel([])
+    other.id = 424242
+    guild = SimpleNamespace(text_channels=[channel, other], threads=[], forums=[], me=SimpleNamespace())
+    scanner = StartupScanner(stubBot)
+    collected = asyncio.run(scanner.collectChannels(guild))
+    assert [ch.id for ch in collected] == [424242]
+
+
+def test_long_channel_scan_is_truncated_and_resumes(stubBot):
+    import config as configModule
+    monkeypatch_limit = 3
+    import scanner as scannerModule
+    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = monkeypatch_limit
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(10, 1, -1)]
+        stubBot.databaseManager.scanStates = {}
+        state_for_two_messages = None
+
+        async def scenario():
+            scanner = StartupScanner(stubBot)
+            await scanner.scanChannelAdaptive(buildChannel(messages), None)
+
+        asyncio.run(scenario())
+        savedState = stubBot.databaseManager.scanStates[10]
+        assert savedState[0] == 0
+        assert savedState[1] != 0
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
+
+
+def test_truncated_channel_is_not_marked_complete(stubBot):
+    import scanner as scannerModule
+    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 2
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(30, 1, -1)]
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
+        state = stubBot.databaseManager.scanStates[10]
+        assert state[0] == 0 and state[1] > 0
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
