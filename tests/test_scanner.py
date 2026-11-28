@@ -569,3 +569,88 @@ def test_scan_skips_channel_without_history(stubBot):
     asyncio.run(scanner.scanChannelAdaptive(NoHistory(), None))
     assert scanner.channelsCompleted == 1
     assert stubBot.databaseManager.saved == []
+
+
+def test_no_scan_target_lacks_history(stubBot):
+    import config as configModule
+
+    class Forum:
+        id = 1470038193222193348
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class It:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return It()
+
+    class Text:
+        id = 1127234875376803903
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class It:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return It()
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    guild = SimpleNamespace(text_channels=[Text()], forums=[Forum()], threads=[], me=SimpleNamespace())
+    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
+    assert targets
+    assert all(hasattr(ch, "history") for ch in targets)
+
+
+def test_startup_log_reports_scannable_count(stubBot, caplog):
+    import logging
+    class Text:
+        id = 700
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class It:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return It()
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
+
+    class Forum:
+        id = 701
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            class It:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return It()
+
+    guild = SimpleNamespace(text_channels=[Text()], forums=[Forum()], threads=[], me=SimpleNamespace())
+    with caplog.at_level(logging.INFO, logger="MacbLogger"):
+        asyncio.run(StartupScanner(stubBot).executeScan(guild))
+    assert "scannable" in caplog.text

@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 import config
 from localization import getLocaleString
+from build_info import describeBuild
 from message_fields import (
     buildReplyRef,
     cleanAttachmentUrl,
@@ -142,8 +143,15 @@ class StartupScanner:
         self.bot.currentBootScanned = 0
         self.totalChannels = len(textChannels)
         threadCount = sum(1 for ch in textChannels if isinstance(ch, discord.Thread))
-        if threadCount:
-            logger.info(f"Startup scan targets {self.totalChannels} units ({threadCount} threads, {self.totalChannels - threadCount} channels)")
+        scannable = sum(1 for ch in textChannels if hasattr(ch, "history"))
+        logger.info(
+            f"Startup scan build {describeBuild()} targets {self.totalChannels} units "
+            f"({threadCount} threads, {self.totalChannels - threadCount} channels, {scannable} scannable)"
+        )
+        if scannable != self.totalChannels:
+            logger.warning(
+                f"{self.totalChannels - scannable} scan targets have no history() and will be skipped"
+            )
         self.channelsCompleted = 0
 
         channelQueue = asyncio.Queue()
