@@ -84,6 +84,12 @@ class StartupScanner:
 
     async def collectChannels(self, guild):
         channels = [ch for ch in guild.text_channels if ch.permissions_for(guild.me).read_message_history]
+        for forum in getattr(guild, "forums", []):
+            try:
+                if forum.permissions_for(guild.me).read_message_history:
+                    channels.append(forum)
+            except Exception:
+                continue
         seenThreads = set()
         for thread in guild.threads:
             try:
@@ -96,12 +102,19 @@ class StartupScanner:
             if not hasattr(channel, "archived_threads"):
                 continue
             try:
+                archivedCount = 0
                 async for thread in channel.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
+                    archivedCount += 1
                     if thread.id in seenThreads:
                         continue
                     if thread.permissions_for(guild.me).read_message_history:
                         channels.append(thread)
                         seenThreads.add(thread.id)
+                if archivedCount >= MAX_ARCHIVED_THREADS_PER_CHANNEL:
+                    logger.warning(
+                        f"Archived thread listing hit the {MAX_ARCHIVED_THREADS_PER_CHANNEL}-thread cap for channel "
+                        f"{channel.id}; older archived threads are not indexed (raise MAX_ARCHIVED_THREADS_PER_CHANNEL if needed)"
+                    )
             except Exception as threadEx:
                 logger.debug(f"Archived thread listing skipped for channel {channel.id}: {str(threadEx)}")
         return channels

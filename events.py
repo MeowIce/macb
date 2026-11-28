@@ -198,7 +198,7 @@ class BotEvents:
                     "authorId": dbData[1],
                     "authorName": dbData[2],
                     "authorAvatar": dbData[5],
-                    "content": dbData[9],
+                    "content": self.pendingEdits.get(payload.message_id, dbData[9]),
                     "attachments": attachmentsList,
                     "replyReference": replyRef,
                     "replyContent": replyContent,
@@ -577,8 +577,17 @@ class BotEvents:
                         break
             finally:
                 self.editFlushTasks.pop(messageId, None)
-                self.pendingEdits.pop(messageId, None)
+                await self.dropPendingEditWhenCommitted(messageId)
+
         holder["task"] = asyncio.create_task(flush())
+
+    async def dropPendingEditWhenCommitted(self, messageId):
+        pendingContent = self.pendingEdits.get(messageId)
+        if pendingContent is None:
+            return
+        row = await asyncio.to_thread(self.bot.databaseManager.getMessage, messageId)
+        if row is None or (row[9] if len(row) > 9 else None) == pendingContent:
+            self.pendingEdits.pop(messageId, None)
 
     async def flushPendingEdits(self, timeout=5.0):
         tasks = [holder.get("task") for holder in self.editFlushTasks.values() if holder.get("task")]

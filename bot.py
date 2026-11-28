@@ -127,7 +127,8 @@ class HealthWatchdog:
             self.bot.databaseManager.isBatchActive = False
             self.bot.databaseManager.isReady = await self.bot.databaseManager.initDatabaseLocked()
             self.bot.databaseManager.startWorker(loop)
-            self.feedHeartbeat("DatabaseWorker")
+            if self.bot.databaseManager.isReady:
+                self.feedHeartbeat("DatabaseWorker")
         elif taskName == "LogDispatcherWorker":
             for task in list(self.bot.logDispatcher.workerTasks):
                 await self._cancelTask(task)
@@ -428,7 +429,7 @@ class MACB(commands.Bot):
             except Exception as sendError:
                 logger.error(f"Failed to send report: {str(sendError)}")
             finally:
-                if not reportSent:
+                if not reportSent and not isManual:
                     self.restoreReportCounters(counters)
             if not reportSent:
                 return False

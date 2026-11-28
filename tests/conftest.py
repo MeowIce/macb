@@ -9,9 +9,9 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 TEST_DIR = tempfile.mkdtemp(prefix="macb-tests-")
-os.environ.setdefault("BOT_TOKEN", "test-token")
-os.environ.setdefault("TARGET_GUILD_ID", "1")
-os.environ.setdefault("LOG_CHANNEL_ID", "2")
+os.environ["BOT_TOKEN"] = "test-token"
+os.environ["TARGET_GUILD_ID"] = "1"
+os.environ["LOG_CHANNEL_ID"] = "2"
 os.environ.setdefault("DB_PATH", os.path.join(TEST_DIR, "chatlog.db"))
 os.environ.setdefault("BOT_LANG", "en")
 os.environ.setdefault("REPORT_TASK_SCHED", "hourly")

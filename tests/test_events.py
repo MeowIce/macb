@@ -94,6 +94,12 @@ class FakeLog:
 
 
 def buildEvents():
+    handlers = {}
+
+    def eventDecorator(func):
+        handlers[func.__name__] = func
+        return func
+
     bot = SimpleNamespace(
         databaseManager=FakeDb(),
         logDispatcher=FakeLog(),
@@ -110,7 +116,11 @@ def buildEvents():
         bot.presences.append((count, isSyncing))
     bot.presences = []
     bot.updateBotPresence = updateBotPresence
+    bot.event = eventDecorator
+    bot.tree = SimpleNamespace(command=lambda **kw: (lambda fn: fn))
     events = BotEvents(bot)
+    events.setupEvents()
+    events.handlers = handlers
     return events, bot
 
 
@@ -149,21 +159,20 @@ def test_mark_live_event_evicts_oldest_when_full():
 
 def test_delete_before_commit_still_enqueues_delete_and_marks_live():
     events, bot = buildEvents()
-    payload = Payload(guild_id=1, message_id=99, channel_id=10)
-
-    async def scenario():
-        await events.setupEvents.__wrapped__() if False else None
-
-    eventsForDelete = events
-
-    async def handler(payload):
-        eventsForDelete.markLiveEvent(payload.message_id)
-        enqueued = await eventsForDelete.bot.databaseManager.enqueueAction("delete", payload.message_id)
-        return enqueued
-
-    assert run(handler(payload)) is True
+    payload = Payload(guild_id=1, message_id=99, channel_id=10, cached_message=None)
+    run(events.handlers["on_raw_message_delete"](payload))
     assert ("delete", 99) in bot.databaseManager.actions
     assert 99 in events.activeLiveEventIdSet
+
+
+def test_delete_card_uses_pending_edit_content():
+    events, bot = buildEvents()
+    bot.databaseManager.rows[99] = (99, 7, "user", "User", None, "av", 10, "chan", None, "stale-db", "[]", "[]", "[]", "{}", 0, "[]")
+    events.pendingEdits[99] = "fresh-edit"
+    payload = Payload(guild_id=1, message_id=99, channel_id=10, cached_message=None)
+    run(events.handlers["on_raw_message_delete"](payload))
+    deleteCard = next(p for p in bot.logDispatcher.payloads if p["logType"] == "singleDelete")
+    assert deleteCard["messageData"]["content"] == "fresh-edit"
 
 
 def test_delta_edit_uses_pending_content_for_old_value():

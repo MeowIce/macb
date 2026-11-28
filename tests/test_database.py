@@ -285,3 +285,59 @@ def test_enqueue_reports_true_when_action_was_persisted_to_db(manager):
     assert asyncio.run(manager.enqueueAction("save", list(makeRow(2)))) is True
     stored = manager.writeConn.execute("SELECT COUNT(*) FROM dbDeadLetters").fetchone()[0]
     assert stored == 1
+
+
+def test_update_fields_rejects_unknown_columns(manager):
+    manager._runBatch([("db", "save", makeRow(60, content="orig", updatedAt=1.0), 0)])
+    with pytest.raises(ValueError):
+        manager._runBatch([("db", "updateFields", (60, {"content = 'pwned', content": "x"}), 0)])
+    assert manager.getMessage(60)[9] == "orig"
+
+
+def test_init_survives_legacy_text_stamp(tempDb):
+    class _Bot:
+        pass
+
+    first = databaseModule.DatabaseManager(_Bot())
+    assert first.initDatabase() is True
+    first.writeConn.execute(
+        "INSERT INTO cachedMessages (messageId, channelId, updatedAt) VALUES (1, 10, '2026-01-01')"
+    )
+    first.writeConn.commit()
+    first.writeConn.close()
+    first.sharedReadConn.close()
+
+    second = databaseModule.DatabaseManager(_Bot())
+    try:
+        assert second.initDatabase() is True
+        assert second.nextStamp() > 0
+    finally:
+        second.writeConn.close()
+        second.sharedReadConn.close()
+
+
+def test_spool_is_archived_only_after_all_entries_queue(manager, tmp_path, monkeypatch):
+    import asyncio
+
+    spoolPath = tmp_path / "spool.jsonl"
+    monkeypatch.setattr(databaseModule, "DB_SPOOL_PATH", str(spoolPath))
+    with open(spoolPath, "w", encoding="utf-8") as handle:
+        for index in range(3):
+            handle.write(json.dumps({"actionType": "save", "actionData": list(makeRow(400 + index))}) + "\n")
+    manager.dbQueue = asyncio.Queue(maxsize=1)
+
+    async def scenario():
+        return await manager.replayDbSpool()
+
+    replayed = asyncio.run(scenario())
+    assert replayed == 1
+    assert spoolPath.exists()
+
+
+def test_shutdown_persists_queued_actions_when_worker_is_dead(manager):
+    import asyncio
+
+    manager.workerTask = None
+    manager.dbQueue.put_nowait(("save", list(makeRow(500))))
+    asyncio.run(manager.flushAndClose())
+    assert manager.dbQueue.qsize() == 0

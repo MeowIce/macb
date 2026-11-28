@@ -293,3 +293,31 @@ def test_delete_view_stays_under_limit_with_many_media_categories():
 
 def test_delete_view_stays_under_limit_without_media():
     assert measureDeleteLength("a" * 5000, []) <= MAX_COMPONENT_TEXT
+
+
+def test_replay_worker_also_replays_db_spool():
+    import inspect
+    source = inspect.getsource(LogDispatcher.replayWorker)
+    assert "replayDbSpool" in source
+
+
+def test_escape_fence_handles_long_backtick_runs():
+    for run in range(1, 15):
+        assert "```" not in escapeFence("`" * run)
+
+
+def test_delete_view_survives_backtick_prefixed_content():
+    channel = FakeChannel()
+    dispatcher, _ = buildDispatcher(channel)
+    msg = {
+        "messageId": "123456789012345678",
+        "authorId": 5,
+        "authorName": "a",
+        "content": "`" + "x" * 2000,
+        "attachments": [],
+        "replyReference": {},
+        "contentTypes": "[]",
+    }
+    run(dispatcher.processSingleDeletePipeline(10, msg, {}))
+    view = channel.sent[0]["kwargs"]["view"]
+    assert view.content_length() <= MAX_COMPONENT_TEXT

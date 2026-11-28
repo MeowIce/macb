@@ -12,6 +12,11 @@ DEAD_LETTER_MAX_ATTEMPTS = 3
 DB_SPOOL_PATH = os.path.join(config.baseDir, "db_dead_letters_spool.jsonl")
 BATCH_SIZE = 100
 BATCH_PROGRESS_INTERVAL = 20
+UPDATABLE_FIELDS = frozenset({
+    "content", "attachments", "stickers", "embeds", "replyReference",
+    "contentTypes", "authorName", "authorDisplayName", "authorGlobalName",
+    "authorAvatar", "channelName", "parentChannelName", "updatedAt"
+})
 
 
 class DatabaseManager:
@@ -142,8 +147,11 @@ class DatabaseManager:
             """)
             self.writeConn.commit()
             row = cursor.execute("SELECT MAX(updatedAt) FROM cachedMessages").fetchone()
-            if row and row[0]:
-                self.lastStamp = max(self.lastStamp, float(row[0]))
+            if row and row[0] is not None:
+                try:
+                    self.lastStamp = max(self.lastStamp, float(row[0]))
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring non-numeric updatedAt seed in cachedMessages")
             cursor.close()
             self.isReady = True
             return True
@@ -247,8 +255,11 @@ class DatabaseManager:
                     entries.append(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-        os.replace(DB_SPOOL_PATH, DB_SPOOL_PATH + ".replayed")
         return entries
+
+    def _archiveDbSpool(self):
+        if os.path.exists(DB_SPOOL_PATH):
+            os.replace(DB_SPOOL_PATH, DB_SPOOL_PATH + ".replayed")
 
     async def replayDbSpool(self):
         if not self.isReady:
@@ -259,6 +270,7 @@ class DatabaseManager:
             logger.error(f"Failed to read DB dead-letter spool: {str(ex)}")
             return 0
         replayed = 0
+        pending = []
         for entry in entries:
             actionType = entry.get("actionType")
             actionData = entry.get("actionData")
@@ -267,9 +279,16 @@ class DatabaseManager:
             try:
                 self.dbQueue.put_nowait((actionType, actionData))
             except asyncio.QueueFull:
-                await self._persistDeadLetter(actionType, actionData, entry.get("attempts", 0), entry.get("lastError", "spool replay"))
+                pending.append(entry)
                 continue
             replayed += 1
+        if pending:
+            logger.warning(f"DB queue full; {len(pending)} spooled actions stay in the spool for the next replay")
+            return replayed
+        try:
+            await asyncio.to_thread(self._archiveDbSpool)
+        except Exception as ex:
+            logger.error(f"Failed to archive DB dead-letter spool: {str(ex)}")
         if replayed:
             logger.info(f"Replayed {replayed} spooled dead-letter DB actions")
         return replayed
@@ -322,6 +341,19 @@ class DatabaseManager:
         if replayed:
             logger.info(f"Replayed {replayed} dead-letter DB actions into the write queue")
         return replayed
+
+    def _requeueFailedActions(self, normalizedActions):
+        for qName, actType, actData, attempts in normalizedActions:
+            nextAttempts = attempts + 1
+            if nextAttempts < DEAD_LETTER_MAX_ATTEMPTS:
+                try:
+                    self.retryQueue.put_nowait((actType, actData, nextAttempts))
+                    if self.metricsTracker:
+                        self.metricsTracker.incrementRetryEnqueued()
+                except asyncio.QueueFull:
+                    logger.warning(f"Retry queue full during cancel recovery; action {actType} dropped to dead letter")
+            else:
+                logger.warning(f"Batch failed after retries during cancel; action {actType} needs manual recovery")
 
     def _runBatch(self, normalizedActions):
         cursor = self.writeConn.cursor()
@@ -380,6 +412,9 @@ class DatabaseManager:
                     cursor.execute("DELETE FROM cachedMessages WHERE messageId = ?", (actData,))
                 elif actType == "updateFields":
                     mId, fields = actData
+                    illegalKeys = set(fields) - UPDATABLE_FIELDS
+                    if illegalKeys:
+                        raise ValueError(f"updateFields rejected unknown columns: {sorted(illegalKeys)}")
                     setClauses = ", ".join([f"{k} = ?" for k in fields.keys()])
                     values = list(fields.values()) + [mId]
                     if "updatedAt" in fields:
@@ -450,8 +485,9 @@ class DatabaseManager:
                     except asyncio.CancelledError:
                         try:
                             await batchThread
-                        except Exception:
-                            pass
+                        except Exception as threadError:
+                            logger.error(f"Shielded batch failed during cancel: {str(threadError)}")
+                            self._requeueFailedActions(normalizedActions)
                         raise
                     except Exception as batchError:
                         failedError = batchError
@@ -638,7 +674,20 @@ class DatabaseManager:
                 except asyncio.TimeoutError:
                     logger.warning(f"{label} queue drain timed out; {queue.qsize()} actions unprocessed")
         else:
-            logger.warning(f"DB worker not running; {self.dbQueue.qsize()} db and {self.retryQueue.qsize()} retry actions unprocessed")
+            drained = 0
+            for queue in (self.retryQueue, self.dbQueue):
+                while True:
+                    try:
+                        item = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    actionType = item[0]
+                    actionData = item[1]
+                    attempts = item[2] if len(item) == 3 else 0
+                    await self._persistDeadLetter(actionType, actionData, attempts, "worker unavailable at shutdown")
+                    queue.task_done()
+                    drained += 1
+            logger.warning(f"DB worker not running; persisted {drained} queued actions to the dead-letter store")
         if self.workerTask and not self.workerTask.done():
             self.workerTask.cancel()
             try:

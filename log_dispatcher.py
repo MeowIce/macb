@@ -21,7 +21,7 @@ DLQ_RETENTION_SECONDS = 30 * 24 * 3600
 def escapeFence(text):
     if not text:
         return ""
-    return text.replace("```", "`\u200b``")
+    return text.replace("`", "`​")
 
 
 def cleanUrlForLog(urlStr):
@@ -252,6 +252,9 @@ class LogDispatcher:
                 threshold = max(1, int(self.logQueue.maxsize * 0.20))
                 if self.logQueue.qsize() < threshold:
                     await self.replayDeadLetters(limit=10)
+                dbMgr = getattr(self.bot, "databaseManager", None)
+                if dbMgr is not None and getattr(dbMgr, "isReady", False):
+                    await dbMgr.replayDbSpool()
             except asyncio.CancelledError:
                 break
             except Exception as workerEx:
