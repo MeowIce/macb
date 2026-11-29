@@ -28,7 +28,10 @@ OFFLINE_DELETE_CARD_THRESHOLD = 10
 OFFLINE_DELETE_FLUSH_BATCH = 500
 OFFLINE_DELETE_MEDIA_CARD_CAP = 20
 SCAN_PAGES_PER_BOOT = config.scanPagesPerBoot
-CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS = 10
+STATUS_LINE_WIDTH = 150
+ACTIVE_STATUS_LIMIT = 3
+DONE_LINE_LINGER_SECONDS = 5.0
+
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
@@ -75,11 +78,27 @@ def compareMessage(dbRow, msg):
     return changed
 
 
+def statusLine(scanner):
+    parts = []
+    for channelId, (name, count) in list(scanner.activeChannels.items())[:ACTIVE_STATUS_LIMIT]:
+        parts.append(getLocaleString("channelScanStartLog", name=name, id=channelId, count=count))
+    extra = len(scanner.activeChannels) - ACTIVE_STATUS_LIMIT
+    if extra > 0:
+        parts.append(getLocaleString("scanStatusMoreChannels", count=extra))
+    if scanner.lastDone and time.perf_counter() - scanner.lastDoneAt <= DONE_LINE_LINGER_SECONDS:
+        name, channelId, count, seconds = scanner.lastDone
+        parts.append(getLocaleString("channelScanDoneLog", name=name, id=channelId, count=count, seconds=f"{seconds:.2f}"))
+    return " | ".join(parts)
+
 class StartupScanner:
     def __init__(self, bot):
         self.bot = bot
         self.totalChannels = 0
         self.channelsCompleted = 0
+        self.startTime = 0.0
+        self.activeChannels = {}
+        self.lastDone = None
+        self.lastDoneAt = 0.0
 
     async def collectChannels(self, guild):
         skipIds = {config.logChannelId}
@@ -100,6 +119,7 @@ class StartupScanner:
 
     async def executeScan(self, guild):
         startTime = time.perf_counter()
+        self.startTime = startTime
         self.bot.isScanning = True
         await self.bot.updateBotPresence(isSyncing=True)
         if guild.me is None:
@@ -151,7 +171,19 @@ class StartupScanner:
             while not scanDoneEvent.is_set():
                 elapsed = max(time.perf_counter() - startTime, 0.001)
                 speed = self.bot.currentBootScanned / elapsed
-                print(f"{getLocaleString('channelsProgressStr', completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed):<75}", end="", flush=True)
+                statusText = statusLine(self)
+                if statusText:
+                    line = getLocaleString(
+                        "scanStatusLine",
+                        status=statusText,
+                        completed=self.channelsCompleted,
+                        total=self.totalChannels,
+                        count=self.bot.currentBootScanned,
+                        speed=speed,
+                    )
+                else:
+                    line = getLocaleString("channelsProgressStr", completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed)
+                print(f"{line:<{STATUS_LINE_WIDTH}}", end="", flush=True)
                 try:
                     await asyncio.wait_for(scanDoneEvent.wait(), timeout=0.25)
                 except asyncio.TimeoutError:
@@ -186,7 +218,7 @@ class StartupScanner:
 
         elapsed = max(time.perf_counter() - startTime, 0.001)
         speed = self.bot.currentBootScanned / elapsed
-        print(f"{getLocaleString('channelsProgressStr', completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed):<75}", end="", flush=True)
+        print(f"{getLocaleString('channelsProgressStr', completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed):<{STATUS_LINE_WIDTH}}", end="", flush=True)
         print()
         self.bot.totalScanTimeStr = f"{time.perf_counter() - startTime:.2f}"
         self.bot.isScanning = False
@@ -207,6 +239,7 @@ class StartupScanner:
         print()
         gc.collect()
 
+
     async def flushBatch(self, channel, batch):
         if not batch:
             return
@@ -219,6 +252,7 @@ class StartupScanner:
         channelStart = time.perf_counter()
         channelMessages = 0
         scanAnnounced = False
+        channelName = ""
         try:
             if not hasattr(channel, "history"):
                 logger.debug(f"Skipping non-scannable channel type {type(channel).__name__} ({channel.id})")
@@ -245,10 +279,7 @@ class StartupScanner:
                 return
             scanAnnounced = True
             channelName = getattr(channel, "name", "")
-            lastProgressLogAt = time.perf_counter()
-            logger.info(
-                getLocaleString("channelScanStartLog", name=channelName, id=channel.id, count=0)
-            )
+            self.activeChannels[channel.id] = (channelName, 0)
             truncated = False
             resumeCursor = resumeBeforeId if doFullSweep and resumeBeforeId else 0
             fetchedIds = set()
@@ -290,11 +321,7 @@ class StartupScanner:
                     if self.bot.botEvents.isLiveMessage(msg.id):
                         continue
                     channelMessages += 1
-                    if time.perf_counter() - lastProgressLogAt >= CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS:
-                        lastProgressLogAt = time.perf_counter()
-                        logger.info(
-                            getLocaleString("channelScanStartLog", name=channelName, id=channel.id, count=channelMessages)
-                        )
+                    self.activeChannels[channel.id] = (channelName, channelMessages)
                     self.bot.currentBootScanned += 1
                     if maxLocalId is not None and msg.id <= maxLocalId:
                         compareBatch.append(msg)
@@ -330,11 +357,7 @@ class StartupScanner:
                     if self.bot.botEvents.isLiveMessage(msg.id):
                         continue
                     channelMessages += 1
-                    if time.perf_counter() - lastProgressLogAt >= CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS:
-                        lastProgressLogAt = time.perf_counter()
-                        logger.info(
-                            getLocaleString("channelScanStartLog", name=channelName, id=channel.id, count=channelMessages)
-                        )
+                    self.activeChannels[channel.id] = (channelName, channelMessages)
                     fetchedIds.add(msg.id)
                     self.bot.currentBootScanned += 1
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
@@ -406,17 +429,11 @@ class StartupScanner:
         except Exception as scanEx:
             logger.error(f"Error scanning channel history for {channel.id}: {str(scanEx)}")
         finally:
-            self.channelsCompleted += 1
             if scanAnnounced:
-                logger.info(
-                    getLocaleString(
-                        "channelScanDoneLog",
-                        name=channelName,
-                        id=channel.id,
-                        count=channelMessages,
-                        seconds=f"{time.perf_counter() - channelStart:.2f}",
-                    )
-                )
+                self.activeChannels.pop(channel.id, None)
+                self.lastDone = (channelName, channel.id, channelMessages, time.perf_counter() - channelStart)
+                self.lastDoneAt = time.perf_counter()
+            self.channelsCompleted += 1
 
     async def compareChunk(self, messages, scanStartedAt):
         if not messages:

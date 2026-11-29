@@ -952,65 +952,22 @@ def test_bot_only_channel_respects_the_cap_and_resumes_in_boot(stubBot):
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
 
 
-def test_capped_channel_logs_once_not_per_page(stubBot, caplog):
-    import logging
+def test_status_line_shows_active_channels(stubBot):
     import scanner as scannerModule
-    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
-    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5
-    try:
-        messages = [makeMessage(i, content=f"m{i}") for i in range(40, 0, -1)]
-
-        class CursorHistory:
-            def __init__(self, items, before):
-                self.items = items
-                self.before = before
-
-            def __aiter__(self):
-                async def gen():
-                    for item in self.items:
-                        if self.before is not None and item.id >= self.before:
-                            continue
-                        yield item
-                return gen()
-
-        class CursorChannel:
-            id = 10
-            name = "chan"
-            parent = None
-
-            def permissions_for(self, me):
-                return SimpleNamespace(read_message_history=True)
-
-            def history(self, **kwargs):
-                return CursorHistory(messages, getattr(kwargs.get("before"), "id", None))
-
-        stubBot.databaseManager.scanStates = {}
-        with caplog.at_level(logging.INFO, logger="MacbLogger"):
-            asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), None))
-        messages_ = [r.getMessage() for r in caplog.records]
-        assert not [m for m in messages_ if "reached" in m], "the per-page warning must be gone"
-        doneLines = [m for m in messages_ if m.startswith("Đã quét xong kênh")]
-        assert len(doneLines) == 1, f"expected one completion line, got {doneLines}"
-        assert not [m for m in messages_ if "stopped after" in m], "a drained channel is not truncated"
-    finally:
-        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
-
-
-def test_channel_scan_logs_progress_and_completion(stubBot, caplog):
-    import logging
-    import scanner as scannerModule
-    originalInterval = scannerModule.CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS
-    scannerModule.CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS = 0.0
-    try:
-        messages = [makeMessage(i, content=f"m{i}") for i in range(4, 0, -1)]
-        stubBot.databaseManager.scanStates = {}
-        with caplog.at_level(logging.INFO, logger="MacbLogger"):
-            asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
-        text = "\n".join(r.getMessage() for r in caplog.records)
-        assert "Đang quét kênh chan (10), đã quét được 0 tin nhắn." in text
-        assert "Đã quét xong kênh chan (10) với 4 tin nhắn trong" in text
-    finally:
-        scannerModule.CHANNEL_PROGRESS_LOG_INTERVAL_SECONDS = originalInterval
+    messages = [makeMessage(i, content=f"m{i}") for i in range(4, 0, -1)]
+    stubBot.databaseManager.scanStates = {}
+    scan = StartupScanner(stubBot)
+    scan.totalChannels = 1
+    asyncio.run(scan.scanChannelAdaptive(buildChannel(messages), None))
+    doneText = scannerModule.statusLine(scan)
+    assert "Đã quét xong kênh chan (10) với 4 tin nhắn trong" in doneText
+    scan.activeChannels[10] = ("chan", 1234)
+    activeText = scannerModule.statusLine(scan)
+    assert "Đang quét kênh chan (10), đã quét được 1234 tin nhắn." in activeText
+    assert "Đã quét xong" in activeText, "the finished channel lingers briefly"
+    scan.lastDone = None
+    scan.activeChannels.clear()
+    assert scannerModule.statusLine(scan) == ""
 
 
 def test_unchanged_channel_logs_no_scan_lines(stubBot, caplog):
