@@ -247,6 +247,7 @@ class StartupScanner:
             offlineEdits = []
 
             fetchedThisBoot = 0
+            pagesDone = 0
             # resume within the SAME boot: a capped channel continues from its cursor until the
             # per-channel budget is exhausted across pages, so a 20k channel finishes without restarts
             while True:
@@ -270,10 +271,7 @@ class StartupScanner:
                         truncated = True
                         resumeCursor = msg.id
                         pageExhausted = False
-                        logger.warning(
-                            f"Channel {channel.id} reached {MAX_MESSAGES_PER_CHANNEL_SCAN} fetched messages this pass; "
-                            "continuing from here"
-                        )
+                        pagesDone += 1
                     if msg.author.bot:
                         continue
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
@@ -302,6 +300,11 @@ class StartupScanner:
                     break
                 if fetchedThisBoot >= MAX_MESSAGES_PER_CHANNEL_SCAN * SCAN_PAGES_PER_BOOT:
                     break
+            if pagesDone:
+                logger.info(
+                    f"Channel {channel.id}: scanned {fetchedThisBoot} messages in {pagesDone + 1} pages "
+                    f"(cap {MAX_MESSAGES_PER_CHANNEL_SCAN}/page, {SCAN_PAGES_PER_BOOT} pages per boot)"
+                )
 
             if maxLocalId is not None:
                 async for msg in channel.history(after=discord.Object(id=maxLocalId), limit=None, oldest_first=True):

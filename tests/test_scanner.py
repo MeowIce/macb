@@ -950,3 +950,46 @@ def test_bot_only_channel_respects_the_cap_and_resumes_in_boot(stubBot):
         assert state[1] != 0, "a bot-flood channel must stop at the cap and keep a cursor"
     finally:
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+
+
+def test_capped_channel_logs_once_not_per_page(stubBot, caplog):
+    import logging
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(40, 0, -1)]
+
+        class CursorHistory:
+            def __init__(self, items, before):
+                self.items = items
+                self.before = before
+
+            def __aiter__(self):
+                async def gen():
+                    for item in self.items:
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, **kwargs):
+                return CursorHistory(messages, getattr(kwargs.get("before"), "id", None))
+
+        stubBot.databaseManager.scanStates = {}
+        with caplog.at_level(logging.INFO, logger="MacbLogger"):
+            asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), None))
+        perChannel = [r for r in caplog.records if "scanned" in r.getMessage() and "pages" in r.getMessage()]
+        reachedLines = [r for r in caplog.records if "reached" in r.getMessage()]
+        assert len(reachedLines) == 0, "the per-page warning must be gone"
+        assert len(perChannel) == 1, f"expected one summary line, got {len(perChannel)}"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
