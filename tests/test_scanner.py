@@ -996,3 +996,205 @@ def test_unchanged_channel_logs_no_scan_lines(stubBot, caplog):
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "Đang quét kênh" not in text, "a skipped channel must not announce a scan"
     assert "Đã quét xong" not in text
+
+
+def test_bot_heavy_channel_does_not_burn_one_page_per_message(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5
+    try:
+        messages = [makeMessage(i, content="feed", authorBot=True) for i in range(500, 0, -1)]
+        requested = []
+
+        class CountingHistory:
+            def __init__(self, items, before):
+                self.items = items
+                self.before = before
+
+            def __aiter__(self):
+                async def gen():
+                    for item in self.items:
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, **kwargs):
+                before = getattr(kwargs.get("before"), "id", None)
+                requested.append(before)
+                return CountingHistory(messages, before)
+
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), None))
+        assert len(requested) <= 11, f"a page per message means a 500-message channel did {len(requested)} requests"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+
+
+def test_truncated_channel_reports_no_offline_deletes(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    originalPages = scannerModule.SCAN_PAGES_PER_BOOT
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5
+    scannerModule.SCAN_PAGES_PER_BOOT = 1
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(2000, 0, -1)]
+
+        class CursorHistory:
+            def __init__(self, items, before, after, newestFirst):
+                self.items = items
+                self.before = before
+                self.after = after
+                self.newestFirst = newestFirst
+
+            def __aiter__(self):
+                async def gen():
+                    ordered = sorted(self.items, key=lambda item: item.id, reverse=self.newestFirst)
+                    for item in ordered:
+                        if self.after is not None and item.id <= self.after:
+                            continue
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, limit=None, before=None, after=None, oldest_first=False):
+                return CursorHistory(messages, getattr(before, "id", None), getattr(after, "id", None), not oldest_first)
+
+        stubBot.databaseManager.scanStates = {}
+        stubBot.databaseManager.rows = [
+            (messageId, 7, "u", "", "old content", "[]", "{}", None, "text")
+            for messageId in range(1, 501)
+        ]
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), 500))
+        queued = stubBot.databaseManager.deletes
+        assert queued == [], (
+            f"rows 1-500 sit below the fetch window and were never asked for this boot, so they must not "
+            f"be reported deleted: {len(queued)} false offline deletes were queued"
+        )
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+        scannerModule.SCAN_PAGES_PER_BOOT = originalPages
+
+
+def test_completed_resume_chain_does_not_report_rows_fetched_by_earlier_boots(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    originalPages = scannerModule.SCAN_PAGES_PER_BOOT
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5000
+    scannerModule.SCAN_PAGES_PER_BOOT = 10
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(1, 2001)]
+
+        class CursorHistory:
+            def __init__(self, items, before, after, newestFirst):
+                self.items = items
+                self.before = before
+                self.after = after
+                self.newestFirst = newestFirst
+
+            def __aiter__(self):
+                async def gen():
+                    ordered = sorted(self.items, key=lambda item: item.id, reverse=self.newestFirst)
+                    for item in ordered:
+                        if self.after is not None and item.id <= self.after:
+                            continue
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, limit=None, before=None, after=None, oldest_first=False):
+                return CursorHistory(messages, getattr(before, "id", None), getattr(after, "id", None), not oldest_first)
+
+        stubBot.databaseManager.rows = [
+            (messageId, 7, "u", "", "old content", "[]", "{}", None, "text")
+            for messageId in range(1, 20001)
+        ]
+        stubBot.databaseManager.scanStates = {10: (0.0, 2001, 20000, 0.0)}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), 20000))
+        assert stubBot.databaseManager.deletes == [], (
+            "the final boot of a resume chain fetched only rows 1..2000; rows 2001..20000 were fetched "
+            f"by earlier boots, so their absence proves nothing: {len(stubBot.databaseManager.deletes)} "
+            "false offline deletes were queued"
+        )
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+        scannerModule.SCAN_PAGES_PER_BOOT = originalPages
+
+
+def test_genuine_delete_inside_the_covered_window_is_still_reported(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    originalPages = scannerModule.SCAN_PAGES_PER_BOOT
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 5000
+    scannerModule.SCAN_PAGES_PER_BOOT = 10
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(1, 2001) if i != 1500]
+
+        class CursorHistory:
+            def __init__(self, items, before, after, newestFirst):
+                self.items = items
+                self.before = before
+                self.after = after
+                self.newestFirst = newestFirst
+
+            def __aiter__(self):
+                async def gen():
+                    ordered = sorted(self.items, key=lambda item: item.id, reverse=self.newestFirst)
+                    for item in ordered:
+                        if self.after is not None and item.id <= self.after:
+                            continue
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, limit=None, before=None, after=None, oldest_first=False):
+                return CursorHistory(messages, getattr(before, "id", None), getattr(after, "id", None), not oldest_first)
+
+        stubBot.databaseManager.rows = [
+            (messageId, 7, "u", "", "old content", "[]", "{}", None, "text")
+            for messageId in range(1, 2001)
+        ]
+        stubBot.databaseManager.scanStates = {10: (0.0, 2001, 20000, 0.0)}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), 20000))
+        assert stubBot.databaseManager.deletes == [1500], (
+            f"a message missing from the window the boot scanned must still be reported: "
+            f"{stubBot.databaseManager.deletes}"
+        )
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+        scannerModule.SCAN_PAGES_PER_BOOT = originalPages

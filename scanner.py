@@ -348,13 +348,14 @@ class StartupScanner:
             self.slots[slot] = {"id": channel.id, "name": channelName, "count": 0, "done": False, "seconds": 0.0}
             truncated = False
             resumeCursor = resumeBeforeId if doFullSweep and resumeBeforeId else 0
+            startCursor = resumeCursor
             fetchedIds = set()
             saveBatch = []
             compareBatch = []
             offlineEdits = []
 
             fetchedThisBoot = 0
-            pagesDone = 0
+            pagesScanned = 0
             # resume within the SAME boot: a capped channel continues from its cursor until the
             # per-channel budget is exhausted across pages, so a 20k channel finishes without restarts
             while True:
@@ -364,8 +365,10 @@ class StartupScanner:
                     historySource = channel.history(limit=None, oldest_first=False)
                 else:
                     historySource = channel.history(limit=RECENT_WINDOW_LIMIT, oldest_first=False)
+                pagesScanned += 1
                 pageExhausted = True
                 scannedThisPage = 0
+                overCap = False
                 async for msg in historySource:
                     # the cap counts every fetched message, bot messages included: a feed or relay channel
                     # is otherwise unbounded because bot messages are skipped without counting
@@ -378,8 +381,11 @@ class StartupScanner:
                         truncated = True
                         resumeCursor = msg.id
                         pageExhausted = False
-                        pagesDone += 1
                     if msg.author.bot:
+                        # bot messages are never stored, so the cursor moves past them without a save;
+                        # this break must come before the filter or a bot-heavy channel never ends a page
+                        if overCap:
+                            break
                         continue
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
                         self.bot.globalOldestDate = msg.created_at
@@ -413,7 +419,7 @@ class StartupScanner:
                     break
             if truncated:
                 logger.info(
-                    f"Channel {channel.id}: stopped after {fetchedThisBoot} messages in {pagesDone + 1} pages "
+                    f"Channel {channel.id}: stopped after {fetchedThisBoot} messages in {pagesScanned} pages "
                     f"(cap {MAX_MESSAGES_PER_CHANNEL_SCAN}/page, {SCAN_PAGES_PER_BOOT} pages per boot); "
                     "resuming from the cursor next boot"
                 )
@@ -453,6 +459,18 @@ class StartupScanner:
                 )
                 return
 
+            # a row is only provably deleted inside the range this boot actually covered:
+            #   drained full sweep -> paged past the oldest message, so everything is covered
+            #   capped full sweep  -> only [min(fetchedIds), startCursor); older rows were never asked for
+            #                         and rows at or above the start cursor were fetched by an earlier boot
+            #                         of the same resume chain, so neither set proves a deletion
+            #   delta sweep        -> only the newest window above min(fetchedIds)
+            # dropping this bound made the final boot of a resume chain report every previously cached
+            # row as a false offline delete, flooding the log channel with thousands of cards
+            completedSweep = doFullSweep and not truncated
+            coveredFrom = 0 if completedSweep else (min(fetchedIds) if fetchedIds else None)
+            coveredTo = startCursor or float("inf")
+
             pendingDeletes = []
             cursorId = 0
             while True:
@@ -470,8 +488,7 @@ class StartupScanner:
                     cursorId = max(cursorId, rowId)
                     if rowId in fetchedIds or self.bot.botEvents.isLiveMessage(rowId):
                         continue
-                    # shortcut: after a partial (recent-window) sweep only ids inside the fetched range are provably absent; upgrade with a full sweep when delete coverage matters
-                    if not doFullSweep and (not fetchedIds or rowId < min(fetchedIds)):
+                    if coveredFrom is None or rowId < coveredFrom or rowId >= coveredTo:
                         continue
                     pendingDeletes.append({
                         "messageId": rowId,
