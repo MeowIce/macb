@@ -88,7 +88,8 @@ def test_no_unused_or_duplicate_locale_keys():
                     used.add(chunk[1:end])
     defined = set(localization.stringsMap["en"])
     unused = {key for key in defined - used if not key.startswith("reportSchedule")}
-    allowed = {"yes", "no", "botStarting", "periodicReportDaily", "scanCompleteSyncStr", "watchdogStagnation", "scanCompleteFirstStr"}
+    allowed = {"yes", "no", "botStarting", "periodicReportDaily", "scanCompleteSyncStr", "watchdogStagnation",
+               "scanCompleteFirstStr", "channelScanStartLog", "channelScanDoneLog"}
     assert not (unused - allowed), sorted(unused - allowed)
 
 
