@@ -876,3 +876,77 @@ def test_compare_detects_changed_forward_snapshot():
     dbRow = [121, 7, "user", "User", None, "av", 10, "chan", None, "boost", "[]", "[]", "[]",
              json.dumps(dbRef), 0, "[]", time.time() - 3600]
     assert "reply" in compareMessage(dbRow, message)
+
+
+def test_cap_counts_bot_messages_so_bot_flood_channels_are_bounded(stubBot):
+    import scanner as scannerModule
+    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 50
+    try:
+        messages = [makeMessage(i, content="noise", authorBot=True) for i in range(100, 300)]
+        messages += [makeMessage(5, content="human")]
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
+        assert stubBot.databaseManager.scanStates[10][1] != 0, "must record a resume cursor"
+        assert stubBot.databaseManager.scanStates[10][0] == 0, "must not mark the sweep complete"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
+
+
+def test_in_boot_paging_completes_the_channel(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    originalPages = scannerModule.SCAN_PAGES_PER_BOOT
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 3
+    scannerModule.SCAN_PAGES_PER_BOOT = 10
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(20, 0, -1)]
+
+        class CursorHistory:
+            def __init__(self, items, before):
+                self.items = items
+                self.before = before
+
+            def __aiter__(self):
+                async def gen():
+                    for item in self.items:
+                        if self.before is not None and item.id >= self.before:
+                            continue
+                        yield item
+                return gen()
+
+        class CursorChannel:
+            id = 10
+            name = "chan"
+            parent = None
+            archived = False
+
+            def permissions_for(self, me):
+                return SimpleNamespace(read_message_history=True)
+
+            def history(self, **kwargs):
+                return CursorHistory(messages, getattr(kwargs.get("before"), "id", None))
+
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(CursorChannel(), None))
+        savedIds = sorted(row[0] for row in stubBot.databaseManager.saved)
+        assert savedIds == list(range(1, 21)), f"expected all 20 across pages, got {savedIds}"
+        assert stubBot.databaseManager.scanStates[10][1] == 0, "completed sweep clears the resume cursor"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
+        scannerModule.SCAN_PAGES_PER_BOOT = originalPages
+
+
+def test_bot_only_channel_respects_the_cap_and_resumes_in_boot(stubBot):
+    import scanner as scannerModule
+    originalCap = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 10
+    try:
+        messages = [makeMessage(i, content="feed", authorBot=True) for i in range(200, 0, -1)]
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
+        assert stubBot.databaseManager.saved == [], "bot messages are never stored"
+        state = stubBot.databaseManager.scanStates[10]
+        assert state[1] != 0, "a bot-flood channel must stop at the cap and keep a cursor"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap

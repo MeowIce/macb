@@ -27,6 +27,7 @@ DELTA_RECONCILE_INTERVAL_SECONDS = 6 * 3600
 OFFLINE_DELETE_CARD_THRESHOLD = 10
 OFFLINE_DELETE_FLUSH_BATCH = 500
 OFFLINE_DELETE_MEDIA_CARD_CAP = 20
+SCAN_PAGES_PER_BOOT = config.scanPagesPerBoot
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
@@ -245,40 +246,62 @@ class StartupScanner:
             compareBatch = []
             offlineEdits = []
 
-            if doFullSweep and resumeCursor:
-                historySource = channel.history(limit=None, oldest_first=False, before=discord.Object(id=resumeCursor))
-            elif doFullSweep:
-                historySource = channel.history(limit=None, oldest_first=False)
-            else:
-                historySource = channel.history(limit=RECENT_WINDOW_LIMIT, oldest_first=False)
-            scannedThisChannel = 0
-            async for msg in historySource:
-                if msg.author.bot:
-                    continue
-                scannedThisChannel += 1
-                if scannedThisChannel > MAX_MESSAGES_PER_CHANNEL_SCAN:
-                    truncated = True
-                    resumeCursor = msg.id
-                    logger.warning(
-                        f"Channel {channel.id} reached {MAX_MESSAGES_PER_CHANNEL_SCAN} messages this pass; "
-                        "continuing from here on the next boot"
-                    )
+            fetchedThisBoot = 0
+            # resume within the SAME boot: a capped channel continues from its cursor until the
+            # per-channel budget is exhausted across pages, so a 20k channel finishes without restarts
+            while True:
+                if doFullSweep and resumeCursor:
+                    historySource = channel.history(limit=None, oldest_first=False, before=discord.Object(id=resumeCursor))
+                elif doFullSweep:
+                    historySource = channel.history(limit=None, oldest_first=False)
+                else:
+                    historySource = channel.history(limit=RECENT_WINDOW_LIMIT, oldest_first=False)
+                pageExhausted = True
+                scannedThisPage = 0
+                async for msg in historySource:
+                    # the cap counts every fetched message, bot messages included: a feed or relay channel
+                    # is otherwise unbounded because bot messages are skipped without counting
+                    scannedThisPage += 1
+                    fetchedThisBoot += 1
+                    overCap = scannedThisPage > MAX_MESSAGES_PER_CHANNEL_SCAN
+                    if overCap:
+                        # the boundary message is saved before the cursor moves past it, otherwise the
+                        # next page (before=msg.id) would skip it forever
+                        truncated = True
+                        resumeCursor = msg.id
+                        pageExhausted = False
+                        logger.warning(
+                            f"Channel {channel.id} reached {MAX_MESSAGES_PER_CHANNEL_SCAN} fetched messages this pass; "
+                            "continuing from here"
+                        )
+                    if msg.author.bot:
+                        continue
+                    if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
+                        self.bot.globalOldestDate = msg.created_at
+                    fetchedIds.add(msg.id)
+                    if self.bot.botEvents.isLiveMessage(msg.id):
+                        continue
+                    self.bot.currentBootScanned += 1
+                    if maxLocalId is not None and msg.id <= maxLocalId:
+                        compareBatch.append(msg)
+                        if len(compareBatch) >= EDIT_COMPARE_CHUNK:
+                            offlineEdits.extend(await self.compareChunk(compareBatch, scanStartedAt))
+                            compareBatch.clear()
+                        continue
+                    saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
+                    if len(saveBatch) >= config.scanChunkSize:
+                        await self.flushBatch(channel, saveBatch)
+                    if overCap:
+                        break
+                if pageExhausted:
+                    # the channel ran out of history this boot: the sweep is complete, clear the cursor
+                    truncated = False
+                    resumeCursor = 0
                     break
-                if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
-                    self.bot.globalOldestDate = msg.created_at
-                fetchedIds.add(msg.id)
-                if self.bot.botEvents.isLiveMessage(msg.id):
-                    continue
-                self.bot.currentBootScanned += 1
-                if maxLocalId is not None and msg.id <= maxLocalId:
-                    compareBatch.append(msg)
-                    if len(compareBatch) >= EDIT_COMPARE_CHUNK:
-                        offlineEdits.extend(await self.compareChunk(compareBatch, scanStartedAt))
-                        compareBatch.clear()
-                    continue
-                saveBatch.append(extractScanTuple(msg, channel, self.bot.databaseManager.nextStamp()))
-                if len(saveBatch) >= config.scanChunkSize:
-                    await self.flushBatch(channel, saveBatch)
+                if not doFullSweep:
+                    break
+                if fetchedThisBoot >= MAX_MESSAGES_PER_CHANNEL_SCAN * SCAN_PAGES_PER_BOOT:
+                    break
 
             if maxLocalId is not None:
                 async for msg in channel.history(after=discord.Object(id=maxLocalId), limit=None, oldest_first=True):
