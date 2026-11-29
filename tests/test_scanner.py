@@ -952,42 +952,35 @@ def test_bot_only_channel_respects_the_cap_and_resumes_in_boot(stubBot):
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
 
 
-def test_status_line_shows_active_channels(stubBot, monkeypatch):
+def test_status_lines_show_one_row_per_slot(stubBot, monkeypatch):
     import scanner as scannerModule
-    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=200))
     scan = StartupScanner(stubBot)
-    scan.activeChannels[10] = ("chan", 1234)
-    activeText = scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
-    assert "Đang quét kênh chan (10), đã quét được 1234 tin nhắn." in activeText
-    assert "Kênh: 1/2" in activeText
-    scan.activeChannels.clear()
-    scan.lastDone = ("chan", 10, 4, 0.5)
-    scan.lastDoneAt = scannerModule.time.perf_counter()
-    assert "Đã quét xong kênh chan (10) với 4 tin nhắn trong 0.50 giây." in scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
-    scan.lastDone = None
-    assert scannerModule.statusLine(scan, 1, 2, 5000, 12.5).startswith("Kênh: 1/2")
+    scan.slotCount = 3
+    scan.slots = {
+        0: {"id": 10, "name": "media", "count": 3773, "done": False, "seconds": 0.0},
+        1: {"id": 11, "name": "bot", "count": 1439, "done": False, "seconds": 0.0},
+        2: {"id": 12, "name": "trade", "count": 3228, "done": True, "seconds": 3.21},
+    }
+    lines = scannerModule.statusLines(scan, 50, 64, 8440, 120.5)
+    assert len(lines) == 4, "one row per slot plus the totals row"
+    assert lines[0] == "#0: Đang quét kênh media (10), đã quét được 3773 tin nhắn."
+    assert lines[2] == "#2: Đã quét xong kênh trade (12) với 3228 tin nhắn trong 3.21 giây."
+    assert lines[3].startswith("Tổng: Kênh 50/64")
+    scan.slots = {}
+    idle = scannerModule.statusLines(scan, 50, 64, 8440, 120.5)
+    assert idle[0] == "#0: Đang chờ kênh..."
 
 
-def test_status_line_fits_the_terminal_width(stubBot, monkeypatch):
+def test_status_lines_fit_the_terminal_width(stubBot, monkeypatch):
     import scanner as scannerModule
-    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=80))
     scan = StartupScanner(stubBot)
-    for channelId in range(1, 21):
-        scan.activeChannels[channelId] = (f"kênh-{channelId}", channelId * 1000)
-    line = scannerModule.statusLine(scan, 3, 64, 99999, 12.5)
-    assert scannerModule.displayWidth(line) <= 79, f"line overflows the terminal: {scannerModule.displayWidth(line)}"
-
-
-def test_non_tty_output_is_not_wrapped_by_carriage_returns(stubBot, monkeypatch):
-    import scanner as scannerModule
-    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: False, raising=False)
-    scan = StartupScanner(stubBot)
-    scan.activeChannels[10] = ("chan", 1234)
-    line = scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
-    assert "\r" not in line
-    assert "Kênh: 1/2" in line
+    scan.slotCount = 4
+    scan.slots = {slot: {"id": slot, "name": "🎬・kênh-rất-dài-tên-nhé", "count": slot * 1000, "done": False, "seconds": 0.0} for slot in range(4)}
+    lines = scannerModule.statusLines(scan, 3, 64, 99999, 12.5)
+    for line in lines:
+        assert scannerModule.displayWidth(line) <= 79, f"overflow: {scannerModule.displayWidth(line)}"
 
 
 def test_unchanged_channel_logs_no_scan_lines(stubBot, caplog):

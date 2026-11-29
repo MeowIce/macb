@@ -32,8 +32,7 @@ OFFLINE_DELETE_FLUSH_BATCH = 500
 OFFLINE_DELETE_MEDIA_CARD_CAP = 20
 SCAN_PAGES_PER_BOOT = config.scanPagesPerBoot
 STATUS_LINE_WIDTH = 150
-ACTIVE_STATUS_LIMIT = 3
-DONE_LINE_LINGER_SECONDS = 5.0
+STATUS_SLOT_LIMIT = 12
 PLAIN_STATUS_INTERVAL_SECONDS = 30.0
 
 
@@ -91,58 +90,71 @@ def terminalWidth():
     except Exception:
         return STATUS_LINE_WIDTH
 
-def statusParts(scanner):
-    parts = []
-    for channelId, (name, count) in list(scanner.activeChannels.items())[:ACTIVE_STATUS_LIMIT]:
-        parts.append(getLocaleString("channelScanStartLog", name=name, id=channelId, count=count))
-    hidden = len(scanner.activeChannels) - ACTIVE_STATUS_LIMIT
-    if hidden > 0:
-        parts.append(getLocaleString("scanStatusMoreChannels", count=hidden))
-    if scanner.lastDone and time.perf_counter() - scanner.lastDoneAt <= DONE_LINE_LINGER_SECONDS:
-        name, channelId, count, seconds = scanner.lastDone
-        parts.append(getLocaleString("channelScanDoneLog", name=name, id=channelId, count=count, seconds=f"{seconds:.2f}"))
-    return parts
-
 def clipText(text, limit):
     if displayWidth(text) <= limit:
         return text
     out = ""
     for ch in str(text):
-        if displayWidth(out + ch) > limit - 1:
+        if displayWidth(out + ch) > limit - 3:
             break
         out += ch
     return out + "\u2026"
 
-def statusLine(scanner, completed, total, count, speed):
-    totals = getLocaleString("scanTotals", completed=completed, total=total, count=count, speed=speed)
-    if not sys.stdout.isatty():
-        return getLocaleString("channelsProgressStr", completed=completed, total=total, count=count, speed=speed).lstrip("\r")
-    budget = terminalWidth() - 1
-    entries = list(scanner.activeChannels.items())
-    doneText = ""
-    if scanner.lastDone and time.perf_counter() - scanner.lastDoneAt <= DONE_LINE_LINGER_SECONDS:
-        name, channelId, doneCount, seconds = scanner.lastDone
-        doneText = getLocaleString("channelScanDoneLog", name=name, id=channelId, count=doneCount, seconds=f"{seconds:.2f}")
-    def channelPart(channelId, name, channelCount):
-        return getLocaleString("channelScanStartLog", name=name, id=channelId, count=channelCount)
+def slotText(entry):
+    if not entry:
+        return getLocaleString("channelScanIdleLog")
+    if entry["done"]:
+        return getLocaleString(
+            "channelScanDoneLog",
+            name=entry["name"],
+            id=entry["id"],
+            count=entry["count"],
+            seconds=f"{entry['seconds']:.2f}",
+        )
+    return getLocaleString(
+        "channelScanStartLog",
+        name=entry["name"],
+        id=entry["id"],
+        count=entry["count"],
+    )
 
-    def build(done, shown, hidden, includeTotals=True):
-        parts = ([done] if done else []) + shown
-        if hidden > 0:
-            parts = parts + [getLocaleString("scanStatusMoreChannels", count=hidden)]
-        if includeTotals:
-            parts.append(totals)
-        return " | ".join(part for part in parts if part)
+def slotLines(scanner):
+    # a 40-slot block would push every other log line off screen; show the busiest slots and fold the rest
+    shown = min(scanner.slotCount, STATUS_SLOT_LIMIT)
+    ordered = sorted(
+        range(scanner.slotCount),
+        key=lambda slot: (scanner.slots.get(slot, {}).get("done", True), -scanner.slots.get(slot, {}).get("count", 0)),
+    )
+    visible = sorted(ordered[:shown])
+    lines = [getLocaleString("scanSlotLine", slot=slot, text=slotText(scanner.slots.get(slot))) for slot in visible]
+    hidden = scanner.slotCount - shown
+    if hidden > 0:
+        lines.append(getLocaleString("scanSlotsHidden", count=hidden))
+    return lines
 
-    limit = min(len(entries), ACTIVE_STATUS_LIMIT)
-    for includeTotals in (True, False):
-        for showDone in (True, False):
-            for shown in range(limit, -1, -1):
-                shownParts = [channelPart(channelId, name, channelCount) for channelId, (name, channelCount) in entries[:shown]]
-                line = build(doneText if showDone else "", shownParts, len(entries) - shown, includeTotals)
-                if displayWidth(line) <= budget:
-                    return line
-    return clipText(totals, budget)
+def statusLines(scanner, completed, total, count, speed):
+    width = terminalWidth() - 1
+    lines = [clipText(line, width) for line in slotLines(scanner)]
+    lines.append(clipText(getLocaleString("scanTotals", completed=completed, total=total, count=count, speed=speed), width))
+    return lines
+
+class StatusBlock:
+    def __init__(self):
+        self.drawn = 0
+
+    def draw(self, lines):
+        if not sys.stdout.isatty():
+            return
+        width = terminalWidth() - 1
+        buffer = []
+        if self.drawn:
+            buffer.append(f"\x1b[{self.drawn}A")
+        for line in lines:
+            clipped = clipText(line, width)
+            buffer.append(f"\r{clipped}{' ' * max(0, width - displayWidth(clipped))}\n")
+        sys.stdout.write("".join(buffer))
+        sys.stdout.flush()
+        self.drawn = len(lines)
 
 class StartupScanner:
     def __init__(self, bot):
@@ -150,9 +162,8 @@ class StartupScanner:
         self.totalChannels = 0
         self.channelsCompleted = 0
         self.startTime = 0.0
-        self.activeChannels = {}
-        self.lastDone = None
-        self.lastDoneAt = 0.0
+        self.slotCount = 0
+        self.slots = {}
 
     async def collectChannels(self, guild):
         skipIds = {config.logChannelId}
@@ -220,20 +231,22 @@ class StartupScanner:
         scanSemaphore = asyncio.Semaphore(config.maxParallelScans)
         workerCount = max(1, min(config.maxParallelScans, MAX_SCAN_WORKERS))
         scanDoneEvent = asyncio.Event()
+        self.slotCount = min(workerCount, self.totalChannels)
+        self.slots = {}
+        statusBlock = StatusBlock()
 
         lastPlainAt = 0.0
 
         async def progressTicker():
+            nonlocal lastPlainAt
             while not scanDoneEvent.is_set():
                 elapsed = max(time.perf_counter() - startTime, 0.001)
                 speed = self.bot.currentBootScanned / elapsed
-                line = statusLine(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
-                if sys.stdout.isatty():
-                    padding = max(0, terminalWidth() - 1 - displayWidth(line))
-                    print(f"\r{line}{' ' * padding}", end="", flush=True)
-                elif time.perf_counter() - lastPlainAt >= PLAIN_STATUS_INTERVAL_SECONDS:
+                lines = statusLines(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
+                statusBlock.draw(lines)
+                if not sys.stdout.isatty() and time.perf_counter() - lastPlainAt >= PLAIN_STATUS_INTERVAL_SECONDS:
                     lastPlainAt = time.perf_counter()
-                    print(line, flush=True)
+                    print(lines[-1], flush=True)
                 try:
                     await asyncio.wait_for(scanDoneEvent.wait(), timeout=0.25)
                 except asyncio.TimeoutError:
@@ -241,7 +254,7 @@ class StartupScanner:
 
         tickerTask = asyncio.create_task(progressTicker())
 
-        async def worker():
+        async def worker(slot):
             while True:
                 try:
                     channel = channelQueue.get_nowait()
@@ -249,11 +262,11 @@ class StartupScanner:
                     return
                 try:
                     async with scanSemaphore:
-                        await self.scanChannelAdaptive(channel, latestMessagesMap.get(channel.id))
+                        await self.scanChannelAdaptive(channel, latestMessagesMap.get(channel.id), slot)
                 finally:
                     channelQueue.task_done()
 
-        workers = [asyncio.create_task(worker()) for _ in range(workerCount)]
+        workers = [asyncio.create_task(worker(slot)) for slot in range(workerCount)]
         try:
             results = await asyncio.gather(*workers, return_exceptions=True)
             for result in results:
@@ -268,12 +281,11 @@ class StartupScanner:
 
         elapsed = max(time.perf_counter() - startTime, 0.001)
         speed = self.bot.currentBootScanned / elapsed
-        finalLine = statusLine(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
+        finalLines = statusLines(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
         if sys.stdout.isatty():
-            padding = max(0, terminalWidth() - 1 - displayWidth(finalLine))
-            print(f"\r{finalLine}{' ' * padding}")
+            statusBlock.draw(finalLines)
         else:
-            print(finalLine)
+            print(finalLines[-1])
         self.bot.totalScanTimeStr = f"{time.perf_counter() - startTime:.2f}"
         self.bot.isScanning = False
         self.bot.scanComplete = True
@@ -302,7 +314,7 @@ class StartupScanner:
             logger.error(f"Scan save dropped for channel {channel.id} ({len(batch)} messages)")
         batch.clear()
 
-    async def scanChannelAdaptive(self, channel, maxLocalId):
+    async def scanChannelAdaptive(self, channel, maxLocalId, slot=0):
         channelStart = time.perf_counter()
         channelMessages = 0
         scanAnnounced = False
@@ -333,7 +345,7 @@ class StartupScanner:
                 return
             scanAnnounced = True
             channelName = getattr(channel, "name", "")
-            self.activeChannels[channel.id] = (channelName, 0)
+            self.slots[slot] = {"id": channel.id, "name": channelName, "count": 0, "done": False, "seconds": 0.0}
             truncated = False
             resumeCursor = resumeBeforeId if doFullSweep and resumeBeforeId else 0
             fetchedIds = set()
@@ -375,7 +387,9 @@ class StartupScanner:
                     if self.bot.botEvents.isLiveMessage(msg.id):
                         continue
                     channelMessages += 1
-                    self.activeChannels[channel.id] = (channelName, channelMessages)
+                    slotEntry = self.slots.get(slot)
+                    if slotEntry is not None:
+                        slotEntry["count"] = channelMessages
                     self.bot.currentBootScanned += 1
                     if maxLocalId is not None and msg.id <= maxLocalId:
                         compareBatch.append(msg)
@@ -411,7 +425,9 @@ class StartupScanner:
                     if self.bot.botEvents.isLiveMessage(msg.id):
                         continue
                     channelMessages += 1
-                    self.activeChannels[channel.id] = (channelName, channelMessages)
+                    slotEntry = self.slots.get(slot)
+                    if slotEntry is not None:
+                        slotEntry["count"] = channelMessages
                     fetchedIds.add(msg.id)
                     self.bot.currentBootScanned += 1
                     if self.bot.globalOldestDate is None or msg.created_at < self.bot.globalOldestDate:
@@ -484,9 +500,13 @@ class StartupScanner:
             logger.error(f"Error scanning channel history for {channel.id}: {str(scanEx)}")
         finally:
             if scanAnnounced:
-                self.activeChannels.pop(channel.id, None)
-                self.lastDone = (channelName, channel.id, channelMessages, time.perf_counter() - channelStart)
-                self.lastDoneAt = time.perf_counter()
+                self.slots[slot] = {
+                    "id": channel.id,
+                    "name": channelName,
+                    "count": channelMessages,
+                    "done": True,
+                    "seconds": time.perf_counter() - channelStart,
+                }
             self.channelsCompleted += 1
 
     async def compareChunk(self, messages, scanStartedAt):
