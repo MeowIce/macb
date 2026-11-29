@@ -1198,3 +1198,20 @@ def test_genuine_delete_inside_the_covered_window_is_still_reported(stubBot):
     finally:
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
         scannerModule.SCAN_PAGES_PER_BOOT = originalPages
+
+
+def test_finished_slots_sink_below_running_ones(stubBot, monkeypatch):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=200))
+    scan = StartupScanner(stubBot)
+    scan.slotCount = 5
+    scan.slots = {
+        0: {"id": 10, "name": "finished", "count": 900, "done": True, "seconds": 8.4},
+        1: {"id": 11, "name": "running", "count": 120, "done": False, "seconds": 0.0},
+        2: {"id": 12, "name": "also-finished", "count": 500, "done": True, "seconds": 3.2},
+        3: None,
+        4: {"id": 13, "name": "second-running", "count": 44, "done": False, "seconds": 0.0},
+    }
+    lines = scannerModule.slotLines(scan)
+    assert [line.split(":")[0] for line in lines] == ["#1", "#4", "#0", "#2", "#3"], lines
+    assert "running" in lines[0] and "second-running" in lines[1]

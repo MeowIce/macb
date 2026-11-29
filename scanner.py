@@ -118,15 +118,20 @@ def slotText(entry):
         count=entry["count"],
     )
 
+def slotRank(entry):
+    if not entry:
+        return 2
+    return 1 if entry["done"] else 0
+
 def slotLines(scanner):
-    # a 40-slot block would push every other log line off screen; show the busiest slots and fold the rest
+    # finished slots sink below the running ones so the live rows stay on screen, and the cap keeps a
+    # wide MAX_PARALLEL_SCANS from pushing every other log line away
     shown = min(scanner.slotCount, STATUS_SLOT_LIMIT)
-    ordered = sorted(
-        range(scanner.slotCount),
-        key=lambda slot: (scanner.slots.get(slot, {}).get("done", True), -scanner.slots.get(slot, {}).get("count", 0)),
-    )
-    visible = sorted(ordered[:shown])
-    lines = [getLocaleString("scanSlotLine", slot=slot, text=slotText(scanner.slots.get(slot))) for slot in visible]
+    ordered = sorted(range(scanner.slotCount), key=lambda slot: (slotRank(scanner.slots.get(slot)), slot))
+    lines = [
+        getLocaleString("scanSlotLine", slot=slot, text=slotText(scanner.slots.get(slot)))
+        for slot in ordered[:shown]
+    ]
     hidden = scanner.slotCount - shown
     if hidden > 0:
         lines.append(getLocaleString("scanSlotsHidden", count=hidden))
