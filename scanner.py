@@ -1,7 +1,10 @@
 import discord
 import asyncio
 import logging
+import shutil
+import sys
 import time
+import unicodedata
 import json
 from datetime import datetime, timezone
 import config
@@ -31,6 +34,7 @@ SCAN_PAGES_PER_BOOT = config.scanPagesPerBoot
 STATUS_LINE_WIDTH = 150
 ACTIVE_STATUS_LIMIT = 3
 DONE_LINE_LINGER_SECONDS = 5.0
+PLAIN_STATUS_INTERVAL_SECONDS = 30.0
 
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
@@ -78,17 +82,67 @@ def compareMessage(dbRow, msg):
     return changed
 
 
-def statusLine(scanner):
+def displayWidth(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+def terminalWidth():
+    try:
+        return max(40, shutil.get_terminal_size().columns)
+    except Exception:
+        return STATUS_LINE_WIDTH
+
+def statusParts(scanner):
     parts = []
     for channelId, (name, count) in list(scanner.activeChannels.items())[:ACTIVE_STATUS_LIMIT]:
         parts.append(getLocaleString("channelScanStartLog", name=name, id=channelId, count=count))
-    extra = len(scanner.activeChannels) - ACTIVE_STATUS_LIMIT
-    if extra > 0:
-        parts.append(getLocaleString("scanStatusMoreChannels", count=extra))
+    hidden = len(scanner.activeChannels) - ACTIVE_STATUS_LIMIT
+    if hidden > 0:
+        parts.append(getLocaleString("scanStatusMoreChannels", count=hidden))
     if scanner.lastDone and time.perf_counter() - scanner.lastDoneAt <= DONE_LINE_LINGER_SECONDS:
         name, channelId, count, seconds = scanner.lastDone
         parts.append(getLocaleString("channelScanDoneLog", name=name, id=channelId, count=count, seconds=f"{seconds:.2f}"))
-    return " | ".join(parts)
+    return parts
+
+def clipText(text, limit):
+    if displayWidth(text) <= limit:
+        return text
+    out = ""
+    for ch in str(text):
+        if displayWidth(out + ch) > limit - 1:
+            break
+        out += ch
+    return out + "\u2026"
+
+def statusLine(scanner, completed, total, count, speed):
+    totals = getLocaleString("scanTotals", completed=completed, total=total, count=count, speed=speed)
+    if not sys.stdout.isatty():
+        return getLocaleString("channelsProgressStr", completed=completed, total=total, count=count, speed=speed).lstrip("\r")
+    budget = terminalWidth() - 1
+    entries = list(scanner.activeChannels.items())
+    doneText = ""
+    if scanner.lastDone and time.perf_counter() - scanner.lastDoneAt <= DONE_LINE_LINGER_SECONDS:
+        name, channelId, doneCount, seconds = scanner.lastDone
+        doneText = getLocaleString("channelScanDoneLog", name=name, id=channelId, count=doneCount, seconds=f"{seconds:.2f}")
+    def channelPart(channelId, name, channelCount):
+        return getLocaleString("channelScanStartLog", name=name, id=channelId, count=channelCount)
+
+    def build(done, shown, hidden, includeTotals=True):
+        parts = ([done] if done else []) + shown
+        if hidden > 0:
+            parts = parts + [getLocaleString("scanStatusMoreChannels", count=hidden)]
+        if includeTotals:
+            parts.append(totals)
+        return " | ".join(part for part in parts if part)
+
+    limit = min(len(entries), ACTIVE_STATUS_LIMIT)
+    for includeTotals in (True, False):
+        for showDone in (True, False):
+            for shown in range(limit, -1, -1):
+                shownParts = [channelPart(channelId, name, channelCount) for channelId, (name, channelCount) in entries[:shown]]
+                line = build(doneText if showDone else "", shownParts, len(entries) - shown, includeTotals)
+                if displayWidth(line) <= budget:
+                    return line
+    return clipText(totals, budget)
 
 class StartupScanner:
     def __init__(self, bot):
@@ -167,23 +221,19 @@ class StartupScanner:
         workerCount = max(1, min(config.maxParallelScans, MAX_SCAN_WORKERS))
         scanDoneEvent = asyncio.Event()
 
+        lastPlainAt = 0.0
+
         async def progressTicker():
             while not scanDoneEvent.is_set():
                 elapsed = max(time.perf_counter() - startTime, 0.001)
                 speed = self.bot.currentBootScanned / elapsed
-                statusText = statusLine(self)
-                if statusText:
-                    line = getLocaleString(
-                        "scanStatusLine",
-                        status=statusText,
-                        completed=self.channelsCompleted,
-                        total=self.totalChannels,
-                        count=self.bot.currentBootScanned,
-                        speed=speed,
-                    )
-                else:
-                    line = getLocaleString("channelsProgressStr", completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed)
-                print(f"{line:<{STATUS_LINE_WIDTH}}", end="", flush=True)
+                line = statusLine(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
+                if sys.stdout.isatty():
+                    padding = max(0, terminalWidth() - 1 - displayWidth(line))
+                    print(f"\r{line}{' ' * padding}", end="", flush=True)
+                elif time.perf_counter() - lastPlainAt >= PLAIN_STATUS_INTERVAL_SECONDS:
+                    lastPlainAt = time.perf_counter()
+                    print(line, flush=True)
                 try:
                     await asyncio.wait_for(scanDoneEvent.wait(), timeout=0.25)
                 except asyncio.TimeoutError:
@@ -218,8 +268,12 @@ class StartupScanner:
 
         elapsed = max(time.perf_counter() - startTime, 0.001)
         speed = self.bot.currentBootScanned / elapsed
-        print(f"{getLocaleString('channelsProgressStr', completed=self.channelsCompleted, total=self.totalChannels, count=self.bot.currentBootScanned, speed=speed):<{STATUS_LINE_WIDTH}}", end="", flush=True)
-        print()
+        finalLine = statusLine(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
+        if sys.stdout.isatty():
+            padding = max(0, terminalWidth() - 1 - displayWidth(finalLine))
+            print(f"\r{finalLine}{' ' * padding}")
+        else:
+            print(finalLine)
         self.bot.totalScanTimeStr = f"{time.perf_counter() - startTime:.2f}"
         self.bot.isScanning = False
         self.bot.scanComplete = True

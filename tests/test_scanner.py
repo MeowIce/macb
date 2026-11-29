@@ -952,22 +952,42 @@ def test_bot_only_channel_respects_the_cap_and_resumes_in_boot(stubBot):
         scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = originalCap
 
 
-def test_status_line_shows_active_channels(stubBot):
+def test_status_line_shows_active_channels(stubBot, monkeypatch):
     import scanner as scannerModule
-    messages = [makeMessage(i, content=f"m{i}") for i in range(4, 0, -1)]
-    stubBot.databaseManager.scanStates = {}
+    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=200))
     scan = StartupScanner(stubBot)
-    scan.totalChannels = 1
-    asyncio.run(scan.scanChannelAdaptive(buildChannel(messages), None))
-    doneText = scannerModule.statusLine(scan)
-    assert "Đã quét xong kênh chan (10) với 4 tin nhắn trong" in doneText
     scan.activeChannels[10] = ("chan", 1234)
-    activeText = scannerModule.statusLine(scan)
+    activeText = scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
     assert "Đang quét kênh chan (10), đã quét được 1234 tin nhắn." in activeText
-    assert "Đã quét xong" in activeText, "the finished channel lingers briefly"
-    scan.lastDone = None
+    assert "Kênh: 1/2" in activeText
     scan.activeChannels.clear()
-    assert scannerModule.statusLine(scan) == ""
+    scan.lastDone = ("chan", 10, 4, 0.5)
+    scan.lastDoneAt = scannerModule.time.perf_counter()
+    assert "Đã quét xong kênh chan (10) với 4 tin nhắn trong 0.50 giây." in scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
+    scan.lastDone = None
+    assert scannerModule.statusLine(scan, 1, 2, 5000, 12.5).startswith("Kênh: 1/2")
+
+
+def test_status_line_fits_the_terminal_width(stubBot, monkeypatch):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=80))
+    scan = StartupScanner(stubBot)
+    for channelId in range(1, 21):
+        scan.activeChannels[channelId] = (f"kênh-{channelId}", channelId * 1000)
+    line = scannerModule.statusLine(scan, 3, 64, 99999, 12.5)
+    assert scannerModule.displayWidth(line) <= 79, f"line overflows the terminal: {scannerModule.displayWidth(line)}"
+
+
+def test_non_tty_output_is_not_wrapped_by_carriage_returns(stubBot, monkeypatch):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: False, raising=False)
+    scan = StartupScanner(stubBot)
+    scan.activeChannels[10] = ("chan", 1234)
+    line = scannerModule.statusLine(scan, 1, 2, 5000, 12.5)
+    assert "\r" not in line
+    assert "Kênh: 1/2" in line
 
 
 def test_unchanged_channel_logs_no_scan_lines(stubBot, caplog):
