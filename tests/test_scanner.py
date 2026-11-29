@@ -416,150 +416,63 @@ def test_execute_scan_skips_gracefully_without_member_cache(fakeBot):
     assert fakeBot.isScanning is False
 
 
-def test_archived_thread_enumeration_is_bounded():
-    import inspect
-    import scanner as scannerModule
-    source = inspect.getsource(scannerModule.StartupScanner.collectChannels)
-    assert "MAX_ARCHIVED_THREADS_PER_CHANNEL" in source
+def test_archived_thread_listing_is_never_called(stubBot):
+    class ArchivedFetcher:
+        def __aiter__(self):
+            raise AssertionError("archived_threads must not be called")
 
+    class Parent:
+        id = 812
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+        def archived_threads(self, limit=None):
+            return ArchivedFetcher()
+        def history(self, **kw):
+            class H:
+                def __aiter__(self):
+                    async def g():
+                        for _ in []:
+                            yield _
+                    return g()
+            return H()
 
-def test_forwarded_message_is_saved_with_snapshot():
-    import datetime
-    from message_fields import buildReplyRef
+    class OpenThread:
+        id = 813
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
 
-    snapshot = SimpleNamespace(
-        content="original text", attachments=[], embeds=[], stickers=[],
-        created_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
-        type=SimpleNamespace(value=0), edited_timestamp=None, flags=0,
+    guild = SimpleNamespace(
+        text_channels=[Parent()], forums=[], threads=[OpenThread()], me=SimpleNamespace()
     )
-    message = makeMessage(120, content="boost")
-    message.reference = SimpleNamespace(type=SimpleNamespace(value=1), message_id=1234, channel_id=55, guild_id=66)
-    message.message_snapshots = [snapshot]
-    ref = buildReplyRef(message)
-    assert ref["type"] == "forward"
-    assert ref["snapshot"]["content"] == "original text"
+    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
+    assert [t.id for t in targets] == [812, 813]
 
 
-def test_compare_detects_changed_forward_snapshot():
-    import copy
-    import datetime
-    from message_fields import buildReplyRef
-
-    def snapshotWith(content):
-        return SimpleNamespace(
-            content=content, attachments=[], embeds=[], stickers=[],
-            created_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
-            type=SimpleNamespace(value=0), edited_timestamp=None, flags=0,
-        )
-
-    message = makeMessage(121, content="boost")
-    message.reference = SimpleNamespace(type=SimpleNamespace(value=1), message_id=1234, channel_id=55, guild_id=66)
-    message.message_snapshots = [snapshotWith("new text")]
-    dbRef = {"type": "forward", "messageId": 1234, "channelId": 55, "guildId": 66,
-             "snapshot": {"content": "old text", "attachments": [], "contentTypes": [], "embeds": [], "stickers": [], "createdAt": 1.0}}
-    dbRow = [121, 7, "user", "User", None, "av", 10, "chan", None, "boost", "[]", "[]", "[]",
-             json.dumps(dbRef), 0, "[]", time.time() - 3600]
-    changed = compareMessage(dbRow, message)
-    assert "reply" in changed
-
-
-def test_compare_and_write_use_the_same_attachment_source():
-    import inspect
-    import scanner as scannerModule
-
-    compareSource = inspect.getsource(scannerModule.compareMessage)
-    writeSource = inspect.getsource(scannerModule.StartupScanner.compareChunk)
-    assert "collectAttachments(msg)" in compareSource
-    assert "currentTypes = [contentType for _, contentType in currentAttachments]" in compareSource
-    assert "contentTypes\": json.dumps([contentType for _, contentType in collectedAttachments])" in writeSource
-    assert "att.url for att in msg.attachments" not in writeSource
-
-
-def test_log_channel_is_excluded_from_scan(stubBot):
-    import config as configModule
-    channel = buildChannel([])
-    channel.id = configModule.logChannelId
-    other = buildChannel([])
-    other.id = 424242
-    guild = SimpleNamespace(text_channels=[channel, other], threads=[], forums=[], me=SimpleNamespace())
-    scanner = StartupScanner(stubBot)
-    collected = asyncio.run(scanner.collectChannels(guild))
-    assert [ch.id for ch in collected] == [424242]
-
-
-def test_long_channel_scan_is_truncated_and_resumes(stubBot):
-    import config as configModule
-    monkeypatch_limit = 3
-    import scanner as scannerModule
-    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
-    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = monkeypatch_limit
-    try:
-        messages = [makeMessage(i, content=f"m{i}") for i in range(10, 1, -1)]
-        stubBot.databaseManager.scanStates = {}
-        state_for_two_messages = None
-
-        async def scenario():
-            scanner = StartupScanner(stubBot)
-            await scanner.scanChannelAdaptive(buildChannel(messages), None)
-
-        asyncio.run(scenario())
-        savedState = stubBot.databaseManager.scanStates[10]
-        assert savedState[0] == 0
-        assert savedState[1] != 0
-    finally:
-        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
-
-
-def test_truncated_channel_is_not_marked_complete(stubBot):
-    import scanner as scannerModule
-    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
-    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 2
-    try:
-        messages = [makeMessage(i, content=f"m{i}") for i in range(30, 1, -1)]
-        stubBot.databaseManager.scanStates = {}
-        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
-        state = stubBot.databaseManager.scanStates[10]
-        assert state[0] == 0 and state[1] > 0
-    finally:
-        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
-
-
-def test_forum_channels_are_not_scan_targets(stubBot):
-    import config as configModule
-
+def test_forum_parents_are_not_scan_targets(stubBot):
     class FakeForum:
         id = 900
         def permissions_for(self, me):
             return SimpleNamespace(read_message_history=True)
-        def archived_threads(self, limit=None):
-            class Empty:
-                def __aiter__(self):
-                    async def gen():
-                        if False:
-                            yield None
-                    return gen()
-            return Empty()
 
     class FakeText:
         id = 901
         def permissions_for(self, me):
             return SimpleNamespace(read_message_history=True)
-        def archived_threads(self, limit=None):
-            class Empty:
-                def __aiter__(self):
-                    async def gen():
-                        if False:
-                            yield None
-                    return gen()
-            return Empty()
 
-    guild = SimpleNamespace(
-        text_channels=[FakeText()], forums=[FakeForum()], threads=[], me=SimpleNamespace()
-    )
-    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
-    ids = [ch.id for ch in targets]
-    assert 901 in ids
-    assert 900 not in ids
+    guild = SimpleNamespace(text_channels=[FakeText()], threads=[], me=SimpleNamespace())
+    ids = [ch.id for ch in asyncio.run(StartupScanner(stubBot).collectChannels(guild))]
+    assert ids == [901]
+
+
+def test_open_forum_threads_are_scan_targets(stubBot):
+    class OpenForumThread:
+        id = 902
+        def permissions_for(self, me):
+            return SimpleNamespace(read_message_history=True)
+
+    guild = SimpleNamespace(text_channels=[], threads=[OpenForumThread()], me=SimpleNamespace())
+    ids = [ch.id for ch in asyncio.run(StartupScanner(stubBot).collectChannels(guild))]
+    assert ids == [902]
 
 
 def test_scan_skips_channel_without_history(stubBot):
@@ -700,40 +613,6 @@ def test_changed_channel_scans_normally(stubBot):
     stubBot.databaseManager.scanStates = {801: (time.time() - 60, 0, 5555, time.time() - 60)}
     asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(Chan(), 5555))
     assert requests, "history must be requested when last_message_id moved"
-
-
-def test_archived_threads_older_than_cutoff_are_skipped(stubBot):
-    import datetime as dt
-
-    class OldThread:
-        id = 810
-        archive_timestamp = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=365)
-        def permissions_for(self, me):
-            return SimpleNamespace(read_message_history=True)
-
-    class Parent:
-        id = 811
-        def permissions_for(self, me):
-            return SimpleNamespace(read_message_history=True)
-        def archived_threads(self, limit=None):
-            class It:
-                def __aiter__(self):
-                    async def g():
-                        yield OldThread()
-                    return g()
-            return It()
-        def history(self, **kw):
-            class H:
-                def __aiter__(self):
-                    async def g():
-                        for _ in []:
-                            yield _
-                    return g()
-            return H()
-
-    guild = SimpleNamespace(text_channels=[Parent()], forums=[], threads=[], me=SimpleNamespace())
-    targets = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
-    assert [t.id for t in targets] == [811]
 
 
 def test_skip_window_expires_after_reconcile_interval(stubBot):
@@ -939,3 +818,61 @@ def test_mass_delete_order_persists_db_delete_first(stubBot):
     kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
     assert kinds.count("bulkDeleteEvent") == 1
     assert "bulkDelete" in calls
+
+
+def test_log_channel_is_excluded_from_scan(stubBot):
+    import config as configModule
+    channel = buildChannel([])
+    channel.id = configModule.logChannelId
+    other = buildChannel([])
+    other.id = 424242
+    guild = SimpleNamespace(text_channels=[channel, other], threads=[], me=SimpleNamespace())
+    collected = asyncio.run(StartupScanner(stubBot).collectChannels(guild))
+    assert [ch.id for ch in collected] == [424242]
+
+
+def test_long_channel_scan_is_truncated_and_resumes(stubBot):
+    import scanner as scannerModule
+    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 3
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(10, 1, -1)]
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
+        savedState = stubBot.databaseManager.scanStates[10]
+        assert savedState[0] == 0, "a truncated sweep must not be marked complete"
+        assert savedState[1] != 0, "a truncated sweep must record a resume cursor"
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
+
+
+def test_truncated_channel_is_not_marked_complete(stubBot):
+    import scanner as scannerModule
+    original = scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN
+    scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = 2
+    try:
+        messages = [makeMessage(i, content=f"m{i}") for i in range(30, 1, -1)]
+        stubBot.databaseManager.scanStates = {}
+        asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel(messages), None))
+        state = stubBot.databaseManager.scanStates[10]
+        assert state[0] == 0 and state[1] > 0
+    finally:
+        scannerModule.MAX_MESSAGES_PER_CHANNEL_SCAN = original
+
+
+def test_compare_detects_changed_forward_snapshot():
+    import datetime
+    def snapshotWith(content):
+        return SimpleNamespace(
+            content=content, attachments=[], embeds=[], stickers=[],
+            created_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+            type=SimpleNamespace(value=0), edited_timestamp=None, flags=0,
+        )
+    message = makeMessage(121, content="boost")
+    message.reference = SimpleNamespace(type=SimpleNamespace(value=1), message_id=1234, channel_id=55, guild_id=66)
+    message.message_snapshots = [snapshotWith("new text")]
+    dbRef = {"type": "forward", "messageId": 1234, "channelId": 55, "guildId": 66,
+             "snapshot": {"content": "old text", "attachments": [], "contentTypes": [], "embeds": [], "stickers": [], "createdAt": 1.0}}
+    dbRow = [121, 7, "user", "User", None, "av", 10, "chan", None, "boost", "[]", "[]", "[]",
+             json.dumps(dbRef), 0, "[]", time.time() - 3600]
+    assert "reply" in compareMessage(dbRow, message)

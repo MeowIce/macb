@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import config
 from localization import getLocaleString
 from build_info import describeBuild
@@ -22,9 +22,7 @@ FULL_SWEEP_INTERVAL_SECONDS = 24 * 3600
 RECENT_WINDOW_LIMIT = 100
 HISTORY_PAGE_SIZE = 200
 MAX_MESSAGES_PER_CHANNEL_SCAN = config.maxMessagesPerChannelScan
-MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
 MAX_SCAN_WORKERS = 40
-ARCHIVED_THREAD_SCAN_DAYS = config.archivedThreadScanDays
 DELTA_RECONCILE_INTERVAL_SECONDS = 6 * 3600
 OFFLINE_DELETE_CARD_THRESHOLD = 10
 OFFLINE_DELETE_FLUSH_BATCH = 500
@@ -87,48 +85,15 @@ class StartupScanner:
             ch for ch in guild.text_channels
             if ch.id not in skipIds and ch.permissions_for(guild.me).read_message_history
         ]
-        forums = [
-            forum for forum in getattr(guild, "forums", [])
-            if forum.permissions_for(guild.me).read_message_history
-        ]
-        containers = textChannels + forums
+        # guild.threads only holds OPEN threads: discord removes a thread from the guild cache the
+        # moment it is archived, so closed threads are never scanned and cost zero requests.
         scanTargets = list(textChannels)
-        seenThreads = set()
         for thread in guild.threads:
             try:
                 if thread.permissions_for(guild.me).read_message_history:
                     scanTargets.append(thread)
-                    seenThreads.add(thread.id)
             except Exception:
                 continue
-        cutoff = datetime.now(timezone.utc) - timedelta(days=ARCHIVED_THREAD_SCAN_DAYS)
-        skippedArchived = 0
-        for parent in containers:
-            try:
-                archivedCount = 0
-                async for thread in parent.archived_threads(limit=MAX_ARCHIVED_THREADS_PER_CHANNEL):
-                    archivedCount += 1
-                    if thread.id in seenThreads:
-                        continue
-                    archiveTimestamp = getattr(thread, "archive_timestamp", None)
-                    if archiveTimestamp is not None and archiveTimestamp < cutoff:
-                        skippedArchived += 1
-                        continue
-                    if thread.permissions_for(guild.me).read_message_history:
-                        scanTargets.append(thread)
-                        seenThreads.add(thread.id)
-                if archivedCount >= MAX_ARCHIVED_THREADS_PER_CHANNEL:
-                    logger.warning(
-                        f"Archived thread listing hit the {MAX_ARCHIVED_THREADS_PER_CHANNEL}-thread cap for channel "
-                        f"{parent.id}; older archived threads are not indexed (raise MAX_ARCHIVED_THREADS_PER_CHANNEL if needed)"
-                    )
-            except Exception as threadEx:
-                logger.debug(f"Archived thread listing skipped for channel {parent.id}: {str(threadEx)}")
-        if skippedArchived:
-            logger.info(
-                f"Skipped {skippedArchived} archived threads older than {ARCHIVED_THREAD_SCAN_DAYS} days "
-                "(raising ARCHIVED_THREAD_SCAN_DAYS includes them again)"
-            )
         return scanTargets
 
     async def executeScan(self, guild):
