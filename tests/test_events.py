@@ -88,7 +88,7 @@ class FakeLog:
         self.payloads = []
         self.logQueue = SimpleNamespace(qsize=lambda: 0, maxsize=5000)
 
-    async def enqueueLogAction(self, payload):
+    async def enqueueLogAction(self, payload, waitSeconds=2.0):
         self.payloads.append(payload)
         return True
 

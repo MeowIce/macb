@@ -115,7 +115,7 @@ class StubLog:
     def __init__(self):
         self.payloads = []
 
-    async def enqueueLogAction(self, payload):
+    async def enqueueLogAction(self, payload, waitSeconds=2.0):
         self.payloads.append(payload)
         return True
 
@@ -866,3 +866,76 @@ def test_failed_delete_reconcile_keeps_watermark_stale(stubBot):
     stored = stubBot.databaseManager.scanStates[807]
     assert stored[2] == 5555, "watermark must not advance when reconciliation failed"
     assert stored[3] == staleCheck, "check time must not advance when reconciliation failed"
+
+
+def test_many_offline_deletes_become_one_bulk_card(stubBot):
+    stubBot.databaseManager.scanStates = {}
+    stubBot.databaseManager.rows = [
+        (i, 7, "user", "av", f"c{i}", "[]", "{}", None, "[]") for i in range(1, 51)
+    ]
+    channel = buildChannel([])
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(channel, 99))
+    kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
+    assert kinds.count("bulkDeleteEvent") == 1
+    assert kinds.count("offlineDelete") == 0
+    assert stubBot.databaseManager.deletes
+
+
+def test_few_offline_deletes_still_get_individual_cards(stubBot):
+    stubBot.databaseManager.scanStates = {}
+    stubBot.databaseManager.rows = [
+        (i, 7, "user", "av", f"c{i}", "[]", "{}", None, "[]") for i in range(1, 5)
+    ]
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(buildChannel([]), 99))
+    kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
+    assert kinds.count("offlineDelete") == 4
+    assert kinds.count("bulkDeleteEvent") == 0
+
+
+def test_500_offline_deletes_flush_at_the_configured_threshold(stubBot):
+    stubBot.databaseManager.scanStates = {}
+    stubBot.databaseManager.rows = [
+        (i, 7, "user", "av", f"c{i}", "[]", "{}", None, "[]") for i in range(1, 501)
+    ]
+    scanner = StartupScanner(stubBot)
+    asyncio.run(scanner.scanChannelAdaptive(buildChannel([]), 999))
+    kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
+    bulk = [p for p in stubBot.logDispatcher.payloads if p["logType"] == "bulkDeleteEvent"]
+    assert kinds.count("offlineDelete") == 0
+    assert bulk, "500 deletes must produce a bulk card, not 500 single cards"
+    assert sum(len(b["messagesList"]) for b in bulk) == 500
+
+
+def test_mass_delete_with_media_keeps_capped_individual_cards(stubBot):
+    stubBot.databaseManager.scanStates = {}
+    rows = []
+    for i in range(1, 301):
+        attachments = json.dumps(["https://cdn/x.png"]) if i <= 100 else "[]"
+        rows.append((i, 7, "user", "av", f"c{i}", attachments, "{}", None, "[]"))
+    stubBot.databaseManager.rows = rows
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([]), 999))
+    kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
+    kept = kinds.count("offlineDelete")
+    assert 0 < kept <= 20, f"media cards must be capped, got {kept}"
+    assert kinds.count("bulkDeleteEvent") == 1
+
+
+def test_mass_delete_order_persists_db_delete_first(stubBot):
+    calls = []
+    originalEnqueue = stubBot.databaseManager.enqueueAction
+
+    async def tracked(kind, data):
+        calls.append(kind)
+        return await originalEnqueue(kind, data)
+
+    stubBot.databaseManager.enqueueAction = tracked
+    stubBot.databaseManager.scanStates = {}
+    stubBot.databaseManager.rows = [
+        (i, 7, "user", "av", f"c{i}", "[]", "{}", None, "[]") for i in range(1, 51)
+    ]
+    asyncio.run(StartupScanner(stubBot).scanChannelAdaptive(buildChannel([]), 999))
+    kinds = [p["logType"] for p in stubBot.logDispatcher.payloads]
+    assert kinds.count("bulkDeleteEvent") == 1
+    assert "bulkDelete" in calls

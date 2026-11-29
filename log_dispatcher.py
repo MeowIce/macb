@@ -12,6 +12,7 @@ from localization import getLocaleString
 logger = logging.getLogger("MacbLogger")
 
 MAX_COMPONENT_TEXT = 4000
+BULK_REPORT_CONTENT_LIMIT = 1000
 MAX_FILES_PER_MESSAGE = 10
 REPLAY_LEASE_SECONDS = 900.0
 DEAD_LETTER_MAX_ATTEMPTS = 5
@@ -262,22 +263,36 @@ class LogDispatcher:
                 logger.error(f"Error in replayWorker loop: {str(workerEx)}")
                 await asyncio.sleep(30)
 
-    async def enqueueLogAction(self, actionPayload):
+    async def enqueueLogAction(self, actionPayload, waitSeconds=2.0):
+        # shortcut: the scanner passes waitSeconds=0 so a saturated log channel cannot stall a scan;
+        # realtime handlers keep a small budget so one 429 retry does not push live evidence to the DLQ
         try:
-            await asyncio.wait_for(self.logQueue.put(actionPayload), timeout=5.0)
+            if waitSeconds <= 0:
+                self.logQueue.put_nowait(actionPayload)
+            else:
+                await asyncio.wait_for(self.logQueue.put(actionPayload), timeout=waitSeconds)
             if self.metricsTracker:
                 self.metricsTracker.updateLogQueue(self.logQueue.qsize())
             return True
-        except asyncio.TimeoutError:
-            logger.warning("Log queue is full; operation timed out")
+        except (asyncio.QueueFull, asyncio.TimeoutError):
+            logger.warning("Log queue is full; persisting payload to dead letters")
             if self.metricsTracker:
                 self.metricsTracker.incrementQueueDropped()
-            await self.persistLogDeadLetter(actionPayload, "log queue full timeout")
+            await self._persistDeadLetterBounded(actionPayload, "log queue full")
             return False
         except Exception as ex:
             logger.error(f"Error enqueuing log action: {str(ex)}")
-            await self.persistLogDeadLetter(actionPayload, str(ex))
+            await self._persistDeadLetterBounded(actionPayload, str(ex))
             return False
+
+    async def _persistDeadLetterBounded(self, actionPayload, reason):
+        # the DB writer may be busy; never let a dead-letter write stall the producer
+        try:
+            await asyncio.wait_for(self.persistLogDeadLetter(actionPayload, reason), timeout=0.5)
+        except asyncio.TimeoutError:
+            if self.metricsTracker:
+                self.metricsTracker.incrementDeadLetterPersistFailed()
+            logger.critical("Dead-letter write timed out; payload dropped for this event")
 
     async def logConsumerWorker(self):
         while True:
@@ -490,16 +505,42 @@ class LogDispatcher:
             getLocaleString("bulkReason", reason=reason),
             getLocaleString("bulkDetectTime", time=datetime.now().strftime('%d/%m/%Y %H:%M:%S')) + "\n"
         ]
+        reportBudget = max(0, config.maxPayloadBytesLimit - 65536)
+        reportSize = 0
+        includedCount = 0
+        truncatedCount = 0
         for msg in messagesList:
             try:
                 msgId = int(msg.get("messageId") or 0)
             except (TypeError, ValueError):
                 msgId = 0
             sentTimeStr = discord.utils.snowflake_time(msgId).astimezone().strftime("%d/%m/%Y %H:%M:%S") if msgId else getLocaleString("unknown")
-            logReport.append(getLocaleString("bulkMsgAuthor", time=sentTimeStr, authorId=msg.get('authorId') or getLocaleString("unknown"), name=msg.get('authorName', '')))
-            logReport.append(getLocaleString("bulkMsgId", id=msgId if msgId else getLocaleString("unknown")))
-            logReport.append(getLocaleString("bulkMsgContent", content=msg.get('content') or getLocaleString("empty")))
-            logReport.append("-" * 40)
+            contentText = msg.get('content') or getLocaleString("empty")
+            rowLimit = max(BULK_REPORT_CONTENT_LIMIT, reportBudget // max(1, len(messagesList)))
+            if len(contentText) > rowLimit:
+                contentText = contentText[:rowLimit] + "..."
+            entryLines = [
+                getLocaleString("bulkMsgAuthor", time=sentTimeStr, authorId=msg.get('authorId') or getLocaleString("unknown"), name=msg.get('authorName', '')),
+                getLocaleString("bulkMsgId", id=msgId if msgId else getLocaleString("unknown")),
+                getLocaleString("bulkMsgContent", content=contentText),
+            ]
+            # FIX 3: replies and attachments stay visible in the report even when the bulk path is used
+            replyEntry = msg.get("replyReference") or {}
+            if isinstance(replyEntry, dict) and replyEntry.get("messageId"):
+                entryLines.append(getLocaleString("bulkMsgReply", id=replyEntry["messageId"]))
+            attachmentUrls = [str(url) for url in (msg.get("attachments") or []) if url]
+            if attachmentUrls:
+                entryLines.append(getLocaleString("bulkMsgAttachments", urls=", ".join(attachmentUrls)))
+            entryLines.append("-" * 40)
+            entrySize = len("\n".join(entryLines).encode("utf-8")) + 1
+            if reportSize + entrySize > reportBudget:
+                truncatedCount = len(messagesList) - includedCount
+                break
+            logReport.extend(entryLines)
+            reportSize += entrySize
+            includedCount += 1
+        if truncatedCount:
+            logReport.append(f"... {truncatedCount} more messages omitted to stay within the upload limit")
         reportBytes = "\n".join(logReport).encode("utf-8")
 
         layoutView = discord.ui.LayoutView(timeout=None)

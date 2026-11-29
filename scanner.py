@@ -26,6 +26,9 @@ MAX_ARCHIVED_THREADS_PER_CHANNEL = 200
 MAX_SCAN_WORKERS = 40
 ARCHIVED_THREAD_SCAN_DAYS = config.archivedThreadScanDays
 DELTA_RECONCILE_INTERVAL_SECONDS = 6 * 3600
+OFFLINE_DELETE_CARD_THRESHOLD = 10
+OFFLINE_DELETE_FLUSH_BATCH = 500
+OFFLINE_DELETE_MEDIA_CARD_CAP = 20
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
 # shortcut: a partial sweep can only prove absence inside the fetched window; the 24h full sweep closes the gap
@@ -375,7 +378,7 @@ class StartupScanner:
                         "contentTypes": row[8],
                         "isOffline": True
                     })
-                if len(pendingDeletes) >= 200:
+                if len(pendingDeletes) >= OFFLINE_DELETE_FLUSH_BATCH:
                     await self.dispatchDeleteBatch(channel, pendingDeletes)
                     pendingDeletes = []
             await self.dispatchDeleteBatch(channel, pendingDeletes)
@@ -432,21 +435,38 @@ class StartupScanner:
                 "newContent": msg.content if msg.content is not None else "",
                 "contentTypes": json.dumps([att.content_type for att in msg.attachments]),
                 "changedFields": changed
-            })
+            }, waitSeconds=0)
         return edits
 
     async def dispatchDeleteBatch(self, channel, deletes):
         if not deletes:
             return
-        for item in deletes:
+        # a small batch keeps full detail; a mass purge becomes one summary card plus a report file,
+        # which is the only way to stay inside the log channel's 5-per-5s bucket. Messages that carry
+        # media still get individual cards up to a cap, so attachment preservation survives the batching.
+        saved = await self.bot.databaseManager.enqueueAction("bulkDelete", [d["messageId"] for d in deletes])
+        if not saved:
+            logger.error(f"Offline delete batch not persisted for channel {channel.id} ({len(deletes)} messages)")
+        if len(deletes) >= OFFLINE_DELETE_CARD_THRESHOLD:
+            mediaDeletes = [d for d in deletes if d.get("attachments")][:OFFLINE_DELETE_MEDIA_CARD_CAP]
+            mediaIds = {d["messageId"] for d in mediaDeletes}
+            remaining = [d for d in deletes if d["messageId"] not in mediaIds]
+            if remaining:
+                await self.bot.logDispatcher.enqueueLogAction({
+                    "logType": "bulkDeleteEvent",
+                    "channelId": channel.id,
+                    "messagesList": remaining,
+                    "reason": getLocaleString("bulkOfflineReason")
+                }, waitSeconds=0)
+            cards = mediaDeletes
+        else:
+            cards = deletes
+        for item in cards:
             await self.bot.logDispatcher.enqueueLogAction({
                 "logType": "offlineDelete",
                 "channelId": channel.id,
                 "messageData": item
-            })
-        saved = await self.bot.databaseManager.enqueueAction("bulkDelete", [d["messageId"] for d in deletes])
+            }, waitSeconds=0)
         if saved:
             self.bot.hourlyDeletedMessages += len(deletes)
             self.bot.totalDeletedMessages += len(deletes)
-        else:
-            logger.error(f"Offline delete batch not persisted for channel {channel.id} ({len(deletes)} messages)")
