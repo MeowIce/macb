@@ -32,8 +32,8 @@ OFFLINE_DELETE_FLUSH_BATCH = 500
 OFFLINE_DELETE_MEDIA_CARD_CAP = 20
 SCAN_PAGES_PER_BOOT = config.scanPagesPerBoot
 STATUS_LINE_WIDTH = 150
-STATUS_SLOT_LIMIT = 12
 PLAIN_STATUS_INTERVAL_SECONDS = 30.0
+SCROLL_FRAME_INTERVAL_SECONDS = 5.0
 
 
 # shortcut: edit detection covers text, attachments, contentTypes and reply; stickers/embeds are refreshed by the upsert path when a message is re-saved
@@ -90,6 +90,12 @@ def terminalWidth():
     except Exception:
         return STATUS_LINE_WIDTH
 
+def terminalHeight():
+    try:
+        return max(5, shutil.get_terminal_size().lines)
+    except Exception:
+        return 25
+
 def clipText(text, limit):
     if displayWidth(text) <= limit:
         return text
@@ -124,18 +130,12 @@ def slotRank(entry):
     return 1 if entry["done"] else 0
 
 def slotLines(scanner):
-    # finished slots sink below the running ones so the live rows stay on screen, and the cap keeps a
-    # wide MAX_PARALLEL_SCANS from pushing every other log line away
-    shown = min(scanner.slotCount, STATUS_SLOT_LIMIT)
+    # finished slots sink below the running ones so the live rows stay on screen
     ordered = sorted(range(scanner.slotCount), key=lambda slot: (slotRank(scanner.slots.get(slot)), slot))
-    lines = [
+    return [
         getLocaleString("scanSlotLine", slot=slot, text=slotText(scanner.slots.get(slot)))
-        for slot in ordered[:shown]
+        for slot in ordered
     ]
-    hidden = scanner.slotCount - shown
-    if hidden > 0:
-        lines.append(getLocaleString("scanSlotsHidden", count=hidden))
-    return lines
 
 def statusLines(scanner, completed, total, count, speed):
     width = terminalWidth() - 1
@@ -146,20 +146,31 @@ def statusLines(scanner, completed, total, count, speed):
 class StatusBlock:
     def __init__(self):
         self.drawn = 0
+        self.lastScrollAt = 0.0
 
-    def draw(self, lines):
+    def draw(self, lines, force=False):
         if not sys.stdout.isatty():
             return
         width = terminalWidth() - 1
-        buffer = []
-        if self.drawn:
-            buffer.append(f"\x1b[{self.drawn}A")
-        for line in lines:
-            clipped = clipText(line, width)
-            buffer.append(f"\r{clipped}{' ' * max(0, width - displayWidth(clipped))}\n")
-        sys.stdout.write("".join(buffer))
+        rows = terminalHeight()
+        if max(len(lines), self.drawn) < rows:
+            buffer = [f"\x1b[{self.drawn}A"] if self.drawn else []
+            for line in lines:
+                clipped = clipText(line, width)
+                buffer.append(f"\r{clipped}{' ' * max(0, width - displayWidth(clipped))}\n")
+            sys.stdout.write("".join(buffer))
+            sys.stdout.flush()
+            self.drawn = len(lines)
+            return
+        # a block taller than the window cannot be rewound without scrolling history away, so it is
+        # printed as a fresh frame on a throttle instead of corrupting the redraw
+        now = time.perf_counter()
+        if not force and now - self.lastScrollAt < SCROLL_FRAME_INTERVAL_SECONDS:
+            return
+        self.lastScrollAt = now
+        self.drawn = 0
+        sys.stdout.write("".join(f"{clipText(line, width)}\n" for line in lines))
         sys.stdout.flush()
-        self.drawn = len(lines)
 
 class StartupScanner:
     def __init__(self, bot):
@@ -288,7 +299,7 @@ class StartupScanner:
         speed = self.bot.currentBootScanned / elapsed
         finalLines = statusLines(self, self.channelsCompleted, self.totalChannels, self.bot.currentBootScanned, speed)
         if sys.stdout.isatty():
-            statusBlock.draw(finalLines)
+            statusBlock.draw(finalLines, force=True)
         else:
             print(finalLines[-1])
         self.bot.totalScanTimeStr = f"{time.perf_counter() - startTime:.2f}"

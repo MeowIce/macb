@@ -90,7 +90,7 @@ def test_no_unused_or_duplicate_locale_keys():
     unused = {key for key in defined - used if not key.startswith("reportSchedule")}
     allowed = {"yes", "no", "botStarting", "periodicReportDaily", "scanCompleteSyncStr", "watchdogStagnation",
                "scanCompleteFirstStr", "channelScanStartLog", "channelScanDoneLog", "scanTotals", "scanSlotLine",
-               "channelScanIdleLog", "scanSlotsHidden"}
+               "channelScanIdleLog"}
     assert not (unused - allowed), sorted(unused - allowed)
 
 

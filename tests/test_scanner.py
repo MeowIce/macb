@@ -1215,3 +1215,43 @@ def test_finished_slots_sink_below_running_ones(stubBot, monkeypatch):
     lines = scannerModule.slotLines(scan)
     assert [line.split(":")[0] for line in lines] == ["#1", "#4", "#0", "#2", "#3"], lines
     assert "running" in lines[0] and "second-running" in lines[1]
+
+
+def test_every_slot_gets_a_row_without_a_hidden_summary(stubBot, monkeypatch):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=200))
+    scan = StartupScanner(stubBot)
+    scan.slotCount = 40
+    scan.slots = {
+        slot: {"id": slot, "name": f"chan{slot}", "count": slot * 10, "done": slot % 4 == 0, "seconds": 1.0}
+        for slot in range(40)
+    }
+    lines = scannerModule.slotLines(scan)
+    assert len(lines) == 40, f"expected one row per slot, got {len(lines)}"
+    assert not any("khác" in line for line in lines), "no slot may be folded into a summary row"
+    assert all(line.startswith("#") for line in lines)
+
+
+def test_status_block_redraws_in_place_when_it_fits(monkeypatch, capsys):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=100, lines=50))
+    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
+    block = scannerModule.StatusBlock()
+    block.draw(["a", "b"])
+    block.draw(["c", "d"])
+    out = capsys.readouterr().out
+    assert "\x1b[2A" in out, "a block that fits must be rewound, not reprinted"
+
+
+def test_status_block_does_not_rewind_a_block_taller_than_the_window(monkeypatch, capsys):
+    import scanner as scannerModule
+    monkeypatch.setattr(scannerModule.shutil, "get_terminal_size", lambda *a, **k: SimpleNamespace(columns=100, lines=10))
+    monkeypatch.setattr(scannerModule.sys.stdout, "isatty", lambda: True, raising=False)
+    block = scannerModule.StatusBlock()
+    lines = [f"row{i}" for i in range(40)]
+    block.draw(lines)
+    print("MARKER")
+    block.draw(["x"])
+    out = capsys.readouterr().out
+    assert "\x1b[" not in out, f"an oversized block must not rewind the screen: {out!r}"
+    assert "MARKER" in out
