@@ -6,8 +6,8 @@ Languages: [[Tiếng Việt]](https://github.com/MeowIce/macb/blob/main/README_v
 ## What Makes MACB Stand Out ?
 
 ### For Users & Moderators
-* **Complete Message Logging** - Unlike most chat logging bots, MACB reliably detects edits and deletions on both newly sent and historical messages, even months after they were originally posted.
-* **Full Edit History** - Preserves both original and updated message content, allowing moderators to review every revision.
+* **Complete Message Logging** - Unlike most chat logging bots, MACB reliably detects edits and deletions on both newly sent and historical messages, even months after they were originally posted. Unchanged channels are re-checked at most every 6 hours (`DELTA_RECONCILE_INTERVAL_SECONDS`), with a full 24-hour sweep over older rows.
+* **Edit Tracking** - Detects every edit and keeps the original content alongside the updated one, so moderators can compare before and after. Only the latest revision is stored per message.
 * **Offline Recovery** - Automatically detects and reconstructs message edits and deletions that occurred while the bot was offline.
 * **Bulk Delete Detection** - Differentiates between normal deletions, moderator purges, and bulk delete events using Discord Audit Logs.
 * **Rich Message Context** - Stores replies, embeds, attachments, author information, and attachment MIME types for complete context.
@@ -15,7 +15,7 @@ Languages: [[Tiếng Việt]](https://github.com/MeowIce/macb/blob/main/README_v
 * **Optimized Media Rendering** - Displays images and GIFs directly inside embeds while presenting videos as playable attachments for reliable desktop and mobile viewing.
 
 ### Performance & Efficiency
-* **Fast Indexing** - Synchronizes & Indexes existing server history at over **820 messages/sec**, indexing **27,000+ messages** in under **33 seconds**.
+* **Fast Indexing** - Synchronizes & indexes existing server history at hundreds of messages per second on a single boot (`MAX_MESSAGES_PER_CHANNEL_SCAN` x `SCAN_PAGES_PER_BOOT` per channel, resumed across restarts).
 * **SQLite WAL Architecture** - Uses dedicated read and write connections with WAL mode to support concurrent database operations efficiently.
 * **Delta-Based Startup Scan** - Only scans channels that have changed since the previous shutdown, dramatically reducing startup time on large servers.
 * **Batch Database Writes** - Buffers and commits messages in large batches to minimize disk I/O and maximize throughput.
@@ -23,7 +23,7 @@ Languages: [[Tiếng Việt]](https://github.com/MeowIce/macb/blob/main/README_v
 * **Designed for Large Communities** - Optimized to process large Discord servers with minimal CPU, memory, and database overhead.
 
 ### Administration & Reliability
-* **Slash Commands** - Displays live uptime, database statistics, indexed message count, RAM usage, scan duration, and server information.
+* **Slash Commands** - `getstats` shows live uptime, database statistics, indexed message count, RAM usage, scan duration, and server information; `gethealth` reports runtime health, `getreport` sends a moderation summary immediately, and `replaydeadletters` retries queued log events.
 * **Controlled Startup Logging** - Offline edits and deletes are replayed in order, respecting the log queue and falling back to a dead-letter queue when Discord rate-limits (retained for up to 30 days or five replay attempts).
 * **Scheduled Activity Reports** - Automatically sends hourly or daily moderation summaries to your configured log channel.
 * **Multi-language Support** - Supports both English (`en`) and Vietnamese (`vi`) through a single configuration option.
@@ -34,7 +34,7 @@ Languages: [[Tiếng Việt]](https://github.com/MeowIce/macb/blob/main/README_v
 
 ## Showcase
 ### First startup - Full scan
-Only took ~33s for 27,205 messages !
+Only took ~33s for 27,205 messages on the original test server (results vary with hardware).
 <img width="1066" height="201" alt="image" src="https://github.com/user-attachments/assets/19cec69d-67cb-42ad-9f10-d6da0bb0e021" />  
 
 ### Next startup and onwards - Smart Scan
@@ -103,7 +103,7 @@ Key environment variables in `.env`:
 *   `LOG_CHANNEL_ID`: The ID of the text channel where log messages should be sent.
 *   `BOT_LANG`: Choose `"en"` for English or `"vi"` for Vietnamese.
 
-`TARGET_GUILD_ID` and `LOG_CHANNEL_ID` are required; the bot stops at startup with a clear message if either is blank. Attachments are cached under `CACHE_DIR` (90 days, age-based eviction).
+`TARGET_GUILD_ID` and `LOG_CHANNEL_ID` are required; the bot stops at startup with a clear message if either is blank. Attachments are cached under `CACHE_DIR` (90 days, age-based eviction). A single boot reads at most `MAX_MESSAGES_PER_CHANNEL_SCAN × SCAN_PAGES_PER_BOOT` messages per channel and resumes from a stored cursor on the next boot, so a very large channel may need several restarts to finish indexing.
 
 Example `.env` content:
 ```env
@@ -113,7 +113,7 @@ LOG_CHANNEL_ID=987654321098765432
 BOT_LANG=en
 ```
 > [!NOTE]
-> **On `MAX_PARALLEL_SCANS = 30` and `MAX_PARALLEL_DOWNLOADS = 16`**: These settings are optimized for high-throughput systems. If your hosting environment (VPS/Home server) has limited CPU or network speed, reduce these values to `15` or `20` to prevent network congestion.  
+> **On `MAX_PARALLEL_SCANS = 40` and `MAX_PARALLEL_DOWNLOADS = 16`**: These settings are optimized for high-throughput systems. If your hosting environment (VPS/Home server) has limited CPU or network speed, reduce these values to `15` or `20` to prevent network congestion.  
 >
 > The rest can be left to default values unless specific tuning is needed.
 ## How to Run

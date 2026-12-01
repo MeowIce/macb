@@ -6,8 +6,8 @@ Languages: `[Tiếng Việt]` | [[English]](https://github.com/MeowIce/macb/blob
 ## Điều gì tạo nên sự khác biệt của MACB ?
 
 ### Dành cho Thành viên & Đội ngũ quản trị
-* **Ghi nhật ký tin nhắn toàn diện** - Khác với các bot chatlog thông thường, MACB có khả năng phát hiện chính xác mọi hành vi chỉnh sửa hoặc xóa bỏ đối với cả tin nhắn mới lẫn tin nhắn cũ trong lịch sử, ngay cả khi chúng đã được gửi từ nhiều tháng trước.
-* **Lưu vết toàn bộ lịch sử chỉnh sửa** - MACB bảo toàn cả nội dung gốc lẫn nội dung mới sau khi sửa, giúp ban quản trị dễ dàng đối chiếu mọi phiên bản.
+* **Ghi nhật ký tin nhắn toàn diện** - Khác với các bot chatlog thông thường, MACB có khả năng phát hiện chính xác mọi hành vi chỉnh sửa hoặc xóa bỏ đối với cả tin nhắn mới lẫn tin nhắn cũ trong lịch sử, ngay cả khi chúng đã được gửi từ nhiều tháng trước. Kênh không phát sinh thay đổi được kiểm tra lại tối đa mỗi 6 giờ (`DELTA_RECONCILE_INTERVAL_SECONDS`), kèm một lượt quét toàn bộ 24 giờ cho các dòng cũ.
+* **Theo vết chỉnh sửa** - Phát hiện mọi lượt sửa và giữ lại nội dung gốc bên cạnh nội dung mới, giúp ban quản trị đối chiếu trước và sau. Mỗi tin nhắn chỉ lưu phiên bản gần nhất.
 * **Khôi phục dữ liệu ngoại tuyến** - MACB sẽ tự động quét và tái dựng lại các hành vi sửa hoặc xóa tin nhắn diễn ra trong suốt quãng thời gian bot offline.
 * **Nhận diện xóa tin nhắn hàng loạt** - Phân biệt chính xác giữa các lượt xóa thông thường, lệnh dọn dẹp kênh (purge) của admin, hoặc các sự kiện xóa hàng loạt nhờ việc đối chiếu trực tiếp với Nhật ký kiểm tra (Audit Logs) của Discord.
 * **Giữ trọn vẹn ngữ cảnh trò chuyện** - Lưu trữ đầy đủ thông tin về tin nhắn phản hồi (reply), embed, tệp đính kèm, định dạng MIME cùng profile người gửi để cung cấp ngữ cảnh rõ ràng nhất.
@@ -15,7 +15,7 @@ Languages: `[Tiếng Việt]` | [[English]](https://github.com/MeowIce/macb/blob
 * **Tối ưu hóa hiển thị media** - Hình ảnh và ảnh động GIF được chèn trực tiếp vào embed; video được nạp dưới dạng tệp đính kèm có thể phát ngay, đảm bảo hiển thị mượt mà trên cả giao diện máy tính và điện thoại.
 
 ### Hiệu năng & Tối ưu hóa
-* **Chat indexing siêu tốc** - Tốc độ đồng bộ & indexing lịch sử server đạt hơn **820 tin nhắn/giây**, xử lý xong **hơn 27.000 tin nhắn** chỉ trong vòng chưa đầy **33 giây**.
+* **Chat indexing siêu tốc** - Tốc độ đồng bộ & indexing lịch sử server đạt hàng trăm tin nhắn/giây trong một lần khởi động (`MAX_MESSAGES_PER_CHANNEL_SCAN` x `SCAN_PAGES_PER_BOOT` mỗi kênh, tiếp tục từ con trỏ đã lưu qua các lần restart).
 * **Kiến trúc SQLite WAL tối ưu** - Tách biệt hoàn toàn kết nối đọc và ghi chuyên biệt kết hợp chế độ WAL, giúp xử lý các tác vụ cơ sở dữ liệu đồng thời với độ trễ cực thấp.
 * **Quét khởi động theo phân đoạn (Delta Scan)** - MACB chỉ quét những kênh văn bản có phát sinh thay đổi kể từ lần tắt bot trước đó, giúp rút ngắn tối đa thời gian khởi động trên các máy chủ quy mô lớn.
 * **Ghi cơ sở dữ liệu theo lô (Batching)** - Gom cụm và ghi dữ liệu hàng loạt nhằm giảm thiểu số lần đọc hoặc ghi đĩa (I/O Disk), tối đa hóa thông lượng hệ thống.
@@ -23,7 +23,7 @@ Languages: `[Tiếng Việt]` | [[English]](https://github.com/MeowIce/macb/blob
 * **Chuyên dụng cho các cộng đồng lớn** - Được tinh chỉnh để vận hành trên các server Discord có mật độ tương tác cao với mức tiêu hao tài nguyên CPU, RAM và DB ở ngưỡng tối thiểu.
 
 ### Quản trị & Độ tin cậy hệ thống
-* **Slash Command** - Hiển thị thời gian chạy thực tế (uptime), thống kê DB, tổng số tin nhắn lưu trữ, mức RAM thực tế, thời gian quét và thông tin server.
+* **Slash Command** - `getstats` hiển thị thời gian chạy thực tế (uptime), thống kê DB, tổng số tin nhắn lưu trữ, mức RAM thực tế, thời gian quét và thông tin server; `gethealth` báo cáo tình trạng runtime, `getreport` gửi báo cáo kiểm soát ngay lập tức, và `replaydeadletters` gửi lại các sự kiện log đang chờ.
 * **Log khởi động có kiểm soát** - Sự kiện sửa và xóa ngoại tuyến được phát theo thứ tự, tôn trọng hàng đợi và tự chuyển sang Dead Letter Queue khi Discord giới hạn tốc độ (lưu tối đa 30 ngày hoặc 5 lần gửi lại).
 * **Báo cáo hoạt động định kỳ** - Tự động tổng hợp và gửi báo cáo kiểm soát hàng giờ hoặc hàng ngày về kênh log được chỉ định.
 * **Hỗ trợ đa ngôn ngữ** - Chuyển đổi linh hoạt giữa tiếng Anh (`en`) và tiếng Việt (`vi`) qua một tùy chọn cấu hình duy nhất.
@@ -33,7 +33,7 @@ Languages: `[Tiếng Việt]` | [[English]](https://github.com/MeowIce/macb/blob
 
 ## Hình ảnh Thực tế
 ### Khởi động lần đầu - Quét toàn diện
-Chỉ mất ~33 giây cho 27.205 tin nhắn !
+Chỉ mất ~33 giây cho 27.205 tin nhắn trên server thử nghiệm ban đầu (kết quả thay đổi tùy phần cứng).
 <img width="1066" height="201" alt="image" src="https://github.com/user-attachments/assets/19cec69d-67cb-42ad-9f10-d6da0bb0e021" />  
 
 ### Các lần khởi động tiếp theo - Quét thông minh
@@ -109,7 +109,7 @@ Các biến môi trường chính trong `.env`:
 * `LOG_CHANNEL_ID`: Mã ID của kênh văn bản dùng để nhận nội dung log.
 * `BOT_LANG`: Lựa chọn ngôn ngữ hiển thị; nhập `"en"` cho tiếng Anh hoặc `"vi"` cho tiếng Việt.
 
-`TARGET_GUILD_ID` và `LOG_CHANNEL_ID` là bắt buộc; bot dừng ngay khi khởi động nếu thiếu. Tệp đính kèm được cache trong `CACHE_DIR` (90 ngày, dọn theo tuổi).
+`TARGET_GUILD_ID` và `LOG_CHANNEL_ID` là bắt buộc; bot dừng ngay khi khởi động nếu thiếu. Tệp đính kèm được cache trong `CACHE_DIR` (90 ngày, dọn theo tuổi). Mỗi lần khởi động chỉ đọc tối đa `MAX_MESSAGES_PER_CHANNEL_SCAN × SCAN_PAGES_PER_BOOT` tin nhắn mỗi kênh và tiếp tục từ con trỏ đã lưu ở lần sau, nên kênh rất lớn có thể cần vài lần restart mới indexing xong.
 
 Cấu trúc mẫu trong `.env`:
 
@@ -122,7 +122,7 @@ BOT_LANG=vi
 ```
 
 > [!NOTE]
-> **Về thông số MAX_PARALLEL_SCANS = 30 và MAX_PARALLEL_DOWNLOADS = 16**: Các option này được tối ưu hóa cho các hệ thống có băng thông lớn. Nếu môi trường vận hành (VPS/Home server) có cấu hình CPU hạn chế hoặc đường truyền mạng yếu, bạn nên giảm các giá trị này xuống ngưỡng `15` hoặc `20` để tránh gây nghẽn mạng.  
+> **Về thông số MAX_PARALLEL_SCANS = 40 và MAX_PARALLEL_DOWNLOADS = 16**: Các option này được tối ưu hóa cho các hệ thống có băng thông lớn. Nếu môi trường vận hành (VPS/Home server) có cấu hình CPU hạn chế hoặc đường truyền mạng yếu, bạn nên giảm các giá trị này xuống ngưỡng `15` hoặc `20` để tránh gây nghẽn mạng.  
 >
 > Các thông số còn lại có thể giữ nguyên theo mặc định.
 
